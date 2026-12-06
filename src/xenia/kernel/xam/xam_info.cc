@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -36,6 +37,7 @@
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_strings.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_modules.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xconfig.h"
@@ -79,6 +81,12 @@ DEFINE_bool(in_process_title_relaunch, true,
             "Handle title-to-title launches in-process via full "
             "Shutdown/Setup cycle instead of spawning a new emulator process.",
             "Kernel");
+
+DEFINE_bool(xam_debug_force_output, false,
+            "Print filtered XAM debug messages without changing guest "
+            "return/break semantics.", "Logging");
+DEFINE_bool(xam_debug_log_break_requests, false,
+            "Log suppressed guest RTL debug trap requests.", "Logging");
 
 namespace xe {
 namespace kernel {
@@ -1930,6 +1938,8 @@ dword_result_t XamIsOptionalMediaUpdateInstalled_entry(lpstring_t module_name,
   return version >= min_version;
 }
 DECLARE_XAM_EXPORT1(XamIsOptionalMediaUpdateInstalled, kNone, kImplemented);
+
+#include "xenia/kernel/xam/xam_debug_impl.inc"
 
 }  // namespace xam
 }  // namespace kernel

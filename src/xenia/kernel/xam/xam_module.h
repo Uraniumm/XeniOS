@@ -10,6 +10,7 @@
 #ifndef XENIA_KERNEL_XAM_XAM_MODULE_H_
 #define XENIA_KERNEL_XAM_XAM_MODULE_H_
 
+#include <array>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -71,11 +72,22 @@ class XamModule : public KernelModule {
   void CleanupXNet(bool wsa);
   net::StartupParams xnet_startup_params();
 
+  // Per-emulated-XAM debug levels; reset on XamModule recreation.
+  struct DebugLoggingState {
+    std::mutex mutex;
+    std::array<uint32_t, 17> settings{};
+    uint32_t rtl_output_level = 2;
+    uint32_t rtl_break_level = 1;
+    DebugLoggingState() { settings.fill(0x112); }
+  };
+  DebugLoggingState& debug_logging() { return debug_logging_; }
+
   const std::shared_ptr<XHttpState>& xhttp_state() const {
     return xhttp_state_;
   }
 
  private:
+  DebugLoggingState debug_logging_;
   uint32_t callback_ = 0;
   LoaderData loader_data_;
 
