@@ -30,6 +30,16 @@ constexpr std::string_view kSystemManifestName = "system.manifest";
 std::optional<uint32_t> GetSystemManifestVersion(
     std::span<const uint8_t> manifest);
 
+// The package containing an indexed content resource, with its guest path.
+// Only manifest content-package entries (kind 2) are decoded here.
+struct IndexedSystemPackage {
+  std::string guest_path;
+  uint32_t version = 0;
+};
+
+std::optional<IndexedSystemPackage> FindIndexedSystemPackage(
+    std::span<const uint8_t> manifest, std::string_view indexed_name);
+
 // The version of the file |name| the manifest lists.
 std::optional<uint32_t> FindSystemManifestFile(
     std::span<const uint8_t> manifest, std::string_view name);
