@@ -28,13 +28,13 @@
 #include "xenia/kernel/util/kernel_fwd.h"
 #include "xenia/kernel/util/native_list.h"
 #include "xenia/kernel/util/object_table.h"
+#include "xenia/kernel/util/thread_id_table.h"
 #include "xenia/kernel/xam/xdbf/spa_info.h"
 #include "xenia/kernel/xconfig.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/vfs/virtual_file_system.h"
 
 namespace xe {
-class ByteStream;
 class Emulator;
 namespace cpu {
 class Processor;
@@ -53,8 +53,6 @@ struct XCONTENT_AGGREGATE_DATA;
 
 namespace xe {
 namespace kernel {
-
-constexpr fourcc_t kKernelSaveSignature = make_fourcc("KRNL");
 
 static constexpr const uint16_t kBaseKernelBuildVersion = 1888;
 
@@ -304,8 +302,26 @@ class KernelState {
   // threads to avoid corrupting the CV it's blocked on.
   void ShutdownDispatchThread();
 
-  void RegisterThread(XThread* thread);
+  // Returns a title thread ID for a guest thread of the title process, else a
+  // system one.
+  uint32_t RegisterThread(XThread* thread, uint32_t process);
   void UnregisterThread(XThread* thread);
+  // Holds the title loader lock for the current guest thread, as the console's
+  // loader does around a load, an unload and the DllMain calls. A thread that
+  // finds it held waits like for any critical section, so other guest threads
+  // run meanwhile. Threads that aren't guest threads don't take it.
+  class LoaderLockScope {
+   public:
+    explicit LoaderLockScope(KernelState* kernel_state);
+    ~LoaderLockScope();
+    LoaderLockScope(const LoaderLockScope&) = delete;
+    LoaderLockScope& operator=(const LoaderLockScope&) = delete;
+
+   private:
+    KernelState* kernel_state_;
+    bool held_ = false;
+  };
+
   void OnThreadExecute(XThread* thread);
   void OnThreadExit(XThread* thread);
   object_ref<XThread> GetThreadByID(uint32_t thread_id);
@@ -322,6 +338,8 @@ class KernelState {
                             uint32_t extended_error, uint32_t length,
                             X_HANDLE thread_handle);
 
+  // Leaves a request pending with its event reset until it completes.
+  void PendOverlapped(uint32_t overlapped_ptr);
   void CompleteOverlappedImmediate(uint32_t overlapped_ptr, X_RESULT result);
   void CompleteOverlappedImmediateEx(uint32_t overlapped_ptr, X_RESULT result,
                                      uint32_t extended_error, uint32_t length);
@@ -344,9 +362,6 @@ class KernelState {
       std::function<X_RESULT(uint32_t&, uint32_t&)> completion_callback,
       uint32_t overlapped_ptr, std::function<void()> pre_callback = nullptr,
       std::function<void()> post_callback = nullptr);
-
-  bool Save(ByteStream* stream);
-  bool Restore(ByteStream* stream);
 
   uint32_t notification_position_ = 2;
   XDeploymentType deployment_type_ = XDeploymentType::kOther;
@@ -412,6 +427,7 @@ class KernelState {
   void SetProcessTLSVars(X_KPROCESS* process, int num_slots, int tls_data_size,
                          int tls_static_data_address);
   void InitializeKernelGuestGlobals();
+  std::vector<object_ref<UserModule>> NotifiedModules();
 
   std::vector<xam::XCONTENT_AGGREGATE_DATA> FindTitleUpdate(
       const uint32_t title_id) const;
@@ -445,6 +461,8 @@ class KernelState {
   // Must be guarded by the global critical region.
   util::ObjectTable object_table_;
   std::unordered_map<uint32_t, XThread*> threads_by_id_;
+  util::ThreadIdTable title_thread_ids_{0xF9};
+  util::ThreadIdTable system_thread_ids_{0xFB};
   std::vector<object_ref<XNotifyListener>> notify_listeners_;
   bool has_notified_startup_ = false;
   bool has_notified_live_startup_ = false;
@@ -464,6 +482,10 @@ class KernelState {
   std::vector<PendingProcessAttach> pending_process_attaches_;
   std::vector<TerminateNotification> terminate_notifications_;
   uint32_t kernel_guest_globals_ = 0;
+  // The title process's loader lock, a guest RTL_CRITICAL_SECTION, held around
+  // the DllMain calls as xboxkrnl 17559's XexpAcquireLoaderLock (0x80078F40)
+  // does with its own at 0x801A5DE0.
+  uint32_t title_loader_lock_ = 0;
 
   std::atomic<bool> dispatch_thread_running_;
   object_ref<XHostThread> dispatch_thread_;

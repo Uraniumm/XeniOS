@@ -13,7 +13,6 @@
 
 #include "xenia/kernel/kernel_state.h"
 
-#include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/hid/input_system.h"
@@ -22,6 +21,7 @@
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/xam_live.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xam/xam_private.h"
@@ -32,6 +32,7 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_ob.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_rtl.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xmodule.h"
@@ -165,10 +166,10 @@ KernelState::~KernelState() {
     dpcs.event.reset();
   }
 
-  // The object table reset below would otherwise join the System Link worker
+  // The object table reset below would otherwise join the XNet worker
   // under the global critical region, which the worker's callbacks need.
   if (auto xam = GetKernelModule<xam::XamModule>("xam.xex")) {
-    xam->ShutdownSystemLink();
+    xam->ShutdownXNet();
   }
 
   executable_module_.reset();
@@ -645,16 +646,11 @@ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
 
   // The boot animation is a DLL with no entry point.
   if (module->is_dll_module() && !module->entry_point()) {
-    auto thread = GetKernelModule<xboxkrnl::XboxkrnlModule>("xboxkrnl.exe")
-                      ->StartBootAnimation(module, /*main_thread=*/true);
-    if (thread) {
-      emulator()->processor()->PreLaunch();
-    }
-    return thread;
+    return GetKernelModule<xboxkrnl::XboxkrnlModule>("xboxkrnl.exe")
+        ->StartBootAnimation(module, /*main_thread=*/true);
   }
 
-  // Create a thread to run in.
-  // We start suspended so we can run the debugger prep.
+  // Create a thread to run in, suspended until the launch finishes.
   // The console's XexStartExecutable always starts it on CPU 0.
   auto thread = object_ref<XThread>(new XThread(
       kernel_state(), module->stack_size(), 0, module->entry_point(), 0,
@@ -669,8 +665,10 @@ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
     return nullptr;
   }
 
-  // Waits for a debugger client, if desired.
-  emulator()->processor()->PreLaunch();
+  // XAM's task workers are already waiting when a title starts.
+  if (auto xam = GetKernelModule<xam::XamModule>("xam.xex")) {
+    xam->task_pool().Start();
+  }
 
   return thread;
 }
@@ -767,9 +765,6 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
     dispatch_thread_ = object_ref<XHostThread>(new XHostThread(
         this, 128 * 1024, 0,
         [this]() {
-          // As we run guest callbacks the debugger must be able to suspend us.
-          dispatch_thread_->set_can_debugger_suspend(true);
-
           while (true) {
             std::function<void()> fn;
             {
@@ -914,8 +909,41 @@ X_RESULT KernelState::FinishLoadingUserModule(
   return result;
 }
 
+KernelState::LoaderLockScope::LoaderLockScope(KernelState* kernel_state)
+    : kernel_state_(kernel_state) {
+  if (kernel_state_->title_loader_lock_ && !XThread::IsInThread(nullptr)) {
+    xboxkrnl::xeRtlEnterCriticalSection(
+        kernel_state_->memory()
+            ->TranslateVirtual<xboxkrnl::X_RTL_CRITICAL_SECTION*>(
+                kernel_state_->title_loader_lock_));
+    held_ = true;
+  }
+}
+
+KernelState::LoaderLockScope::~LoaderLockScope() {
+  if (held_) {
+    xboxkrnl::xeRtlLeaveCriticalSection(
+        kernel_state_->memory()
+            ->TranslateVirtual<xboxkrnl::X_RTL_CRITICAL_SECTION*>(
+                kernel_state_->title_loader_lock_),
+        kernel_state_->title_loader_lock_);
+  }
+}
+
 void KernelState::AttachPendingModules(XThread* thread,
                                        uint32_t loader_thread_id) {
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    if (std::ranges::find(pending_process_attaches_, loader_thread_id,
+                          &PendingProcessAttach::loader_thread_id) ==
+        pending_process_attaches_.end()) {
+      return;
+    }
+  }
+  // DllMain runs under the loader lock, never the global critical region: a
+  // DllMain that waits would leave its host thread holding that, and stall
+  // every other thread that takes it.
+  LoaderLockScope loader_lock(this);
   auto global_lock = global_critical_region_.Acquire();
   while (true) {
     auto it = std::ranges::find(pending_process_attaches_, loader_thread_id,
@@ -938,7 +966,8 @@ void KernelState::AttachPendingModules(XThread* thread,
                          xe::countof(args));
 
     global_lock.lock();
-    // Threads that start while DllMain runs skip the module.
+    // A thread that starts while DllMain runs waits for the loader lock and
+    // then gets DLL_THREAD_ATTACH for the module, as on the console.
     module->is_attached_ = true;
   }
 }
@@ -1153,7 +1182,7 @@ X_RESULT KernelState::ApplyTitleUpdate(
 
 void KernelState::UnloadUserModule(const object_ref<UserModule>& module,
                                    bool call_entry) {
-  auto global_lock = global_critical_region_.Acquire();
+  LoaderLockScope loader_lock(this);
 
   if (module->is_dll_module() && module->entry_point() && call_entry) {
     // Call DllMain(DLL_PROCESS_DETACH):
@@ -1168,6 +1197,7 @@ void KernelState::UnloadUserModule(const object_ref<UserModule>& module,
                          xe::countof(args));
   }
 
+  auto global_lock = global_critical_region_.Acquire();
   auto iter = std::ranges::find_if(user_modules_, [&module](const auto& e) {
     return e->path() == module->path();
   });
@@ -1200,8 +1230,9 @@ void KernelState::TerminateTitle() {
 static void HandOffToHostUI(const Emulator::ExitToDashboardCallback& handler) {
   // Unattended, there's no game list to go back to.
   if (handler && !xe::IsUnattended() && handler()) {
-    // Park off guest code until the host's reset or exit ends us; Suspend can
-    // return on POSIX, so loop rather than fall through to TerminateTitle.
+    // Park off guest code until the host's reset or exit ends us. Suspend
+    // returns if the thread is resumed, so loop rather than fall through to
+    // TerminateTitle.
     auto* current_thread = XThread::GetCurrentThread();
     current_thread->Suspend(nullptr);
     // SpinYield parks a fiber, a host sleep would stall its dispatch thread.
@@ -1223,17 +1254,29 @@ void KernelState::PowerOff() {
   TerminateTitle();
 }
 
-void KernelState::RegisterThread(XThread* thread) {
+uint32_t KernelState::RegisterThread(XThread* thread, uint32_t process) {
   auto global_lock = global_critical_region_.Acquire();
-  threads_by_id_[thread->thread_id()] = thread;
+  // Host threads aren't console threads, so they take no title thread ID even
+  // in the title process.
+  auto& table =
+      thread->is_guest_thread() &&
+              memory_->TranslateVirtual<X_KPROCESS*>(process)->process_type ==
+                  X_PROCTYPE_TITLE
+          ? title_thread_ids_
+          : system_thread_ids_;
+  const uint32_t thread_id = table.Allocate();
+  threads_by_id_[thread_id] = thread;
+  return thread_id;
 }
 
 void KernelState::UnregisterThread(XThread* thread) {
   auto global_lock = global_critical_region_.Acquire();
-  auto it = threads_by_id_.find(thread->thread_id());
-  if (it != threads_by_id_.end()) {
-    threads_by_id_.erase(it);
-  }
+  const uint32_t thread_id = thread->thread_id();
+  threads_by_id_.erase(thread_id);
+  auto& table = thread_id >> 24 == title_thread_ids_.high_byte()
+                    ? title_thread_ids_
+                    : system_thread_ids_;
+  table.Release(thread_id);
 }
 
 // The kernel only notifies DLLs about threads of the title process. A thread of
@@ -1245,9 +1288,22 @@ static bool NotifiesDlls(XThread* thread) {
          thread->guest_object<X_KTHREAD>()->process_type == X_PROCTYPE_TITLE;
 }
 
-void KernelState::OnThreadExecute(XThread* thread) {
+// The DLLs a thread start or exit notifies, in load order: attached ones with
+// an entry point. The console copies them out of the module list the same way
+// before it calls any (xboxkrnl 17559, 0x8007B598-0x8007B610).
+std::vector<object_ref<UserModule>> KernelState::NotifiedModules() {
   auto global_lock = global_critical_region_.Acquire();
+  std::vector<object_ref<UserModule>> modules;
+  for (const auto& user_module : user_modules_) {
+    if (user_module->is_dll_module() && user_module->entry_point() &&
+        user_module->is_attached()) {
+      modules.push_back(user_module);
+    }
+  }
+  return modules;
+}
 
+void KernelState::OnThreadExecute(XThread* thread) {
   // Must be called on executing thread.
   assert_true(XThread::GetCurrentThread() == thread);
 
@@ -1255,38 +1311,35 @@ void KernelState::OnThreadExecute(XThread* thread) {
     return;
   }
 
-  // Call DllMain(DLL_THREAD_ATTACH) for each user module:
+  // Call DllMain(DLL_THREAD_ATTACH) for each user module, holding the loader
+  // lock as the console's thread notification (0x8007B520) does:
   // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
+  LoaderLockScope loader_lock(this);
   auto thread_state = thread->thread_state();
-  for (auto user_module : user_modules_) {
-    if (user_module->is_dll_module() && user_module->entry_point() &&
-        user_module->is_attached()) {
-      uint64_t args[] = {
-          user_module->hmodule_ptr(),
-          2,  // DLL_THREAD_ATTACH
-          0,  // 0 because always dynamic
-      };
-      processor()->Execute(thread_state, user_module->entry_point(), args,
-                           xe::countof(args));
-    }
+  for (const auto& user_module : NotifiedModules()) {
+    uint64_t args[] = {
+        user_module->hmodule_ptr(),
+        2,  // DLL_THREAD_ATTACH
+        0,  // 0 because always dynamic
+    };
+    processor()->Execute(thread_state, user_module->entry_point(), args,
+                         xe::countof(args));
   }
   // Imports loaded with the title.
   AttachPendingModules(thread, 0);
 }
 
 void KernelState::OnThreadExit(XThread* thread) {
-  auto global_lock = global_critical_region_.Acquire();
-
   // Must be called on executing thread.
   assert_true(XThread::GetCurrentThread() == thread);
 
-  // Call DllMain(DLL_THREAD_DETACH) for each user module:
+  // Call DllMain(DLL_THREAD_DETACH) for each user module, under the loader
+  // lock:
   // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
-  auto thread_state = thread->thread_state();
-  const bool notifies_dlls = NotifiesDlls(thread);
-  for (auto user_module : user_modules_) {
-    if (notifies_dlls && user_module->is_dll_module() &&
-        user_module->entry_point() && user_module->is_attached()) {
+  if (NotifiesDlls(thread)) {
+    LoaderLockScope loader_lock(this);
+    auto thread_state = thread->thread_state();
+    for (const auto& user_module : NotifiedModules()) {
       uint64_t args[] = {
           user_module->hmodule_ptr(),
           3,  // DLL_THREAD_DETACH
@@ -1296,8 +1349,6 @@ void KernelState::OnThreadExit(XThread* thread) {
                            xe::countof(args));
     }
   }
-
-  emulator()->processor()->OnThreadExit(thread->thread_id());
 }
 
 object_ref<XThread> KernelState::GetThreadByID(uint32_t thread_id) {
@@ -1335,6 +1386,15 @@ uint32_t KernelState::SignedInUserMask() {
 }
 
 void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
+  // Asked outside the global lock, which XNet callbacks take while holding
+  // XNet's own lock.
+  const uint32_t logon_state = (listener->mask() & kXNotifyLive)
+                                   ? xam::LogonState(this)
+                                   : xam::kLogonDisconnected;
+  // An invite accepted before the title started waits for it.
+  const auto invited = (listener->mask() & kXNotifyLive)
+                           ? xam::PendingInviteUser(this)
+                           : std::nullopt;
   auto global_lock = global_critical_region_.Acquire();
   notify_listeners_.push_back(retain_object(listener));
 
@@ -1462,6 +1522,20 @@ void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
   }
 }
 
+void KernelState::PendOverlapped(uint32_t overlapped_ptr) {
+  auto ptr = memory()->TranslateVirtual(overlapped_ptr);
+  XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
+  if (event_handle) {
+    auto ev = object_table()->LookupObject<XObject>(event_handle);
+
+    assert_not_null(ev);
+    if (ev && ev->type() == XObject::Type::Event) {
+      ev.get<XEvent>()->Reset();
+    }
+  }
+}
+
 void KernelState::CompleteOverlappedImmediate(uint32_t overlapped_ptr,
                                               X_RESULT result) {
   // TODO(gibbed): there are games that check 'length' of overlapped as
@@ -1520,18 +1594,8 @@ void KernelState::CompleteOverlappedDeferredEx(
     std::function<X_RESULT(uint32_t&, uint32_t&)> completion_callback,
     uint32_t overlapped_ptr, std::function<void()> pre_callback,
     std::function<void()> post_callback) {
-  auto ptr = memory()->TranslateVirtual(overlapped_ptr);
-  XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+  PendOverlapped(overlapped_ptr);
   const X_HANDLE thread_handle = XThread::GetCurrentThreadHandle();
-  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
-  if (event_handle) {
-    auto ev = object_table()->LookupObject<XObject>(event_handle);
-
-    assert_not_null(ev);
-    if (ev && ev->type() == XObject::Type::Event) {
-      ev.get<XEvent>()->Reset();
-    }
-  }
   std::lock_guard lock(dispatch_mutex_);
   dispatch_queue_.push_back([this, completion_callback, overlapped_ptr,
                              thread_handle, pre_callback, post_callback]() {
@@ -1549,77 +1613,6 @@ void KernelState::CompleteOverlappedDeferredEx(
     }
   });
   dispatch_cond_.notify_all();
-}
-
-bool KernelState::Save(ByteStream* stream) {
-  XELOGD("Serializing the kernel...");
-  stream->Write(kKernelSaveSignature);
-
-  // Save the object table
-  object_table_.Save(stream);
-
-  // Write the TLS allocation bitmap
-  // We save XThreads absolutely first, as they will execute code upon save
-  // (which could modify the kernel state)
-  auto threads = object_table_.GetObjectsByType<XThread>();
-  uint32_t* num_threads_ptr =
-      reinterpret_cast<uint32_t*>(stream->data() + stream->offset());
-  stream->Write(static_cast<uint32_t>(threads.size()));
-
-  size_t num_threads = threads.size();
-  XELOGD("Serializing {} threads...", threads.size());
-  for (auto thread : threads) {
-    if (!thread->is_guest_thread()) {
-      // Don't save host threads. They can be reconstructed on startup.
-      num_threads--;
-      continue;
-    }
-
-    if (!thread->Save(stream)) {
-      XELOGD("Failed to save thread \"{}\"", thread->name());
-      num_threads--;
-    }
-  }
-
-  *num_threads_ptr = static_cast<uint32_t>(num_threads);
-
-  // Save all other objects
-  auto objects = object_table_.GetAllObjects();
-  uint32_t* num_objects_ptr =
-      reinterpret_cast<uint32_t*>(stream->data() + stream->offset());
-  stream->Write(static_cast<uint32_t>(objects.size()));
-
-  size_t num_objects = objects.size();
-  XELOGD("Serializing {} objects...", num_objects);
-  for (auto object : objects) {
-    auto prev_offset = stream->offset();
-
-    // A user module is a host object only to stay out of the title's handle
-    // numbering, so it still saves.
-    bool user_module = object->type() == XObject::Type::Module &&
-                       static_cast<XModule*>(object.get())->module_type() ==
-                           XModule::ModuleType::kUserModule;
-    if ((object->is_host_object() && !user_module) ||
-        object->type() == XObject::Type::Thread) {
-      // Don't save host objects or save XThreads again
-      num_objects--;
-      continue;
-    }
-
-    stream->Write<uint32_t>(static_cast<uint32_t>(object->type()));
-    if (!object->Save(stream)) {
-      XELOGD("Did not save object of type {}",
-             static_cast<uint32_t>(object->type()));
-      assert_always();
-
-      // Revert backwards and overwrite if a save failed.
-      stream->set_offset(prev_offset);
-      num_objects--;
-    }
-  }
-
-  *num_objects_ptr = static_cast<uint32_t>(num_objects);
-  return true;
 }
 
 // this only gets triggered once per ms at most, so fields other than tick count
@@ -1665,49 +1658,6 @@ uint32_t KernelState::CreateKeTimestampBundle() {
   assert_always(
       "CreateKeTimestampBundle called but bundle not initialized during boot");
   return 0;
-}
-
-bool KernelState::Restore(ByteStream* stream) {
-  // Check the magic value.
-  if (stream->Read<uint32_t>() != kKernelSaveSignature) {
-    return false;
-  }
-
-  // Restore the object table
-  object_table_.Restore(stream);
-
-  // TLS bitmap is now stored per-process in X_KPROCESS structures (in guest
-  // memory) Skip reading old global TLS bitmap if present in old save files
-  auto num_bitmap_entries = stream->Read<uint32_t>();
-  for (uint32_t i = 0; i < num_bitmap_entries; i++) {
-    stream->Read<uint64_t>();  // Discard old data
-  }
-
-  uint32_t num_threads = stream->Read<uint32_t>();
-  XELOGD("Loading {} threads...", num_threads);
-  for (uint32_t i = 0; i < num_threads; i++) {
-    auto thread = XObject::Restore(this, XObject::Type::Thread, stream);
-    if (!thread) {
-      // Can't continue the restore or we risk misalignment.
-      assert_always();
-      return false;
-    }
-  }
-
-  uint32_t num_objects = stream->Read<uint32_t>();
-  XELOGD("Loading {} objects...", num_objects);
-  for (uint32_t i = 0; i < num_objects; i++) {
-    uint32_t type = stream->Read<uint32_t>();
-
-    auto obj = XObject::Restore(this, XObject::Type(type), stream);
-    if (!obj) {
-      // Can't continue the restore or we risk misalignment.
-      assert_always();
-      return false;
-    }
-  }
-
-  return true;
 }
 
 std::bitset<4> KernelState::GetConnectedUsers() const {
@@ -1775,8 +1725,7 @@ void KernelState::QueueDpc(uint32_t dpc_ptr, uint32_t arg1, uint32_t arg2) {
 
 void KernelState::StartProcessorDpcThread(uint8_t cpu) {
   auto& dpcs = processor_dpcs_[cpu];
-  if (dpcs.started.load(std::memory_order_acquire) ||
-      !GuestScheduler::enabled()) {
+  if (dpcs.started.load(std::memory_order_acquire)) {
     return;
   }
   auto global_lock = global_critical_region_.Acquire();
@@ -1792,7 +1741,6 @@ void KernelState::StartProcessorDpcThread(uint8_t cpu) {
         return 0;
       },
       GetSystemProcess(), true));
-  dpcs.thread->set_can_debugger_suspend(true);
   dpcs.thread->set_name(fmt::format("DPC Processor {}", cpu));
   if (XFAILED(dpcs.thread->Create())) {
     dpcs.thread.reset();
@@ -1890,7 +1838,7 @@ void KernelState::EmulateCPInterruptDPC(uint32_t interrupt_callback,
                                         uint32_t source, uint32_t cpu) {
   // Source 0 is vblank, where the console's graphics DPC enters background
   // mode. Before the callback check, which the console also does without one.
-  if (source == 0 && GuestScheduler::enabled()) {
+  if (source == 0) {
     guest_scheduler()->EnterBackgroundMode();
   }
   if (!interrupt_callback) {
@@ -2058,6 +2006,13 @@ void KernelState::InitializeKernelGuestGlobals() {
       memory_->TranslateVirtual<KernelGuestGlobals*>(kernel_guest_globals_);
   memset(block, 0, sizeof(KernelGuestGlobals));
   util::XeInitializeListHead(&block->loaded_modules, memory_);
+
+  title_loader_lock_ =
+      memory_->SystemHeapAlloc(xboxkrnl::xeRtlCriticalSectionSize());
+  xboxkrnl::xeRtlInitializeCriticalSection(
+      memory_->TranslateVirtual<xboxkrnl::X_RTL_CRITICAL_SECTION*>(
+          title_loader_lock_),
+      title_loader_lock_);
 
   auto idle_process = memory()->TranslateVirtual<X_KPROCESS*>(GetIdleProcess());
   InitializeProcess(idle_process, X_PROCTYPE_IDLE, 0, 0, 0);

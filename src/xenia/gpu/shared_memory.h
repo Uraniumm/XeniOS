@@ -24,6 +24,8 @@ class SharedMemory {
   static constexpr uint32_t kBufferSize = 1 << kBufferSizeLog2;
 
   virtual ~SharedMemory();
+
+  Memory& memory() const { return memory_; }
   // Call in the implementation-specific ClearCache.
   virtual void ClearCache();
   virtual void SetSystemPageBlocksValidWithGpuDataWritten();
@@ -110,10 +112,9 @@ class SharedMemory {
                              unsigned int& current_upload_range,
                              std::pair<uint32_t, uint32_t>* uploads);
 
-  // Marks the range and, if not exact_range, potentially its surroundings
-  // (to up to the first GPU-written page, as an access violation exception
-  // count optimization) as modified by the CPU, also invalidating GPU-written
-  // pages directly in the range.
+  // Marks the pages of the range as modified by the CPU, also invalidating
+  // GPU-written pages in it. Only these pages, even for an access violation,
+  // so CPU writes next to textures leave them valid.
   std::pair<uint32_t, uint32_t> MemoryInvalidationCallback(
       uint32_t physical_address_start, uint32_t length, bool exact_range);
 
@@ -145,8 +146,6 @@ class SharedMemory {
   static constexpr uint32_t kHostGpuMemoryOptimalSparseAllocationLog2 = 22;
   static_assert(kHostGpuMemoryOptimalSparseAllocationLog2 <= kBufferSizeLog2);
 
-  Memory& memory() const { return memory_; }
-
   uint32_t page_size_log2() const { return page_size_log2_; }
 
   uint32_t host_gpu_memory_sparse_granularity_log2() const {
@@ -175,6 +174,17 @@ class SharedMemory {
   virtual bool UploadRanges(
       const std::pair<uint32_t, uint32_t>* upload_page_ranges,
       uint32_t num_upload_ranges) = 0;
+
+  // Starts tracking which pages have been requested or written by the GPU
+  // since the last ClearSubmissionUsedPages, for a backend that can record an
+  // upload ahead of the commands of its submission.
+  void TrackSubmissionUsedPages();
+  void ClearSubmissionUsedPages();
+  // Within UploadRanges, whether any page being uploaded has been requested or
+  // written by the GPU since the last ClearSubmissionUsedPages.
+  bool upload_pages_used_in_submission() const {
+    return upload_pages_used_in_submission_;
+  }
 
   const std::vector<std::pair<uint32_t, uint32_t>>& trace_download_ranges() {
     return trace_download_ranges_;
@@ -209,6 +219,12 @@ class SharedMemory {
   uint64_t fire_sequence_ = 0;
 
   bool EnsureHostGpuMemoryAllocated(uint32_t start, uint32_t length);
+
+  // One bit per page, empty unless tracked.
+  std::vector<uint64_t> submission_used_pages_;
+  bool upload_pages_used_in_submission_ = false;
+  bool AnySubmissionPageUsed(uint32_t page_first, uint32_t page_last) const;
+  void MarkSubmissionPagesUsed(uint32_t page_first, uint32_t page_last);
   uint32_t host_gpu_memory_sparse_granularity_log2_ = UINT32_MAX;
   std::vector<uint64_t> host_gpu_memory_sparse_allocated_;
   uint32_t host_gpu_memory_sparse_allocations_ = 0;
@@ -255,6 +271,15 @@ class SharedMemory {
   // Bitmap of dirty 64-entry chunks of valid_and_gpu_written, so localized GPU
   // writes only copy the chunks that changed.
   uint32_t dirty_blocks_ = 0;
+
+  // Page ranges of the most recent GPU writes.
+  static constexpr uint32_t kGpuWriteHistorySize = 4096;
+  std::pair<uint32_t, uint32_t> gpu_write_history_[kGpuWriteHistorySize];
+  uint64_t gpu_write_count_ = 0;
+  void RecordGpuWrite(uint32_t page_first, uint32_t page_last) {
+    gpu_write_history_[gpu_write_count_++ % kGpuWriteHistorySize] =
+        std::make_pair(page_first, page_last);
+  }
 
   unsigned num_system_page_flags_ = 0;
 

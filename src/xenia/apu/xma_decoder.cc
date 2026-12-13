@@ -196,7 +196,6 @@ X_STATUS XmaDecoder::Setup(kernel::KernelState* kernel_state) {
               ->GetIdleProcess()));  // this one doesnt need any process
                                      // actually. never calls any guest code
   worker_thread_->set_name("XMA Decoder");
-  worker_thread_->set_can_debugger_suspend(true);
   worker_thread_->Create();
 
   return X_STATUS_SUCCESS;
@@ -220,7 +219,7 @@ void XmaDecoder::WorkerThreadMain() {
     if (did_work) {
       continue;
     }
-    xe::threading::Wait(work_event_.get(), false);
+    xe::threading::Wait(work_event_.get());
   }
   worker_loop_running_ = false;
 }
@@ -232,13 +231,9 @@ void XmaDecoder::Shutdown() {
     work_event_->Set();
   }
 
-  if (paused_) {
-    Resume();
-  }
-
   if (worker_thread_) {
     // Wait for work thread.
-    xe::threading::Wait(worker_thread_->thread(), false);
+    xe::threading::Wait(worker_thread_->thread());
     worker_thread_.reset();
   }
 

@@ -264,8 +264,6 @@ GuestScheduler::GuestScheduler(KernelState* kernel_state)
 
 GuestScheduler::~GuestScheduler() { Shutdown(); }
 
-bool GuestScheduler::enabled() { return cvars::guest_scheduler; }
-
 int GuestScheduler::DispatchCpuOf(uint8_t guest_cpu) const {
   // Wrap rather than fold to 0: an out-of-range guest CPU is already unusual,
   // and folding every one of them onto CPU 0 stacks them on the dispatch
@@ -383,7 +381,7 @@ void GuestScheduler::Shutdown() {
     // only leaves via the preempt flag, so keep raising it until the loop
     // drains.
     int waited_ms = 0;
-    while (xe::threading::Wait(cpu.host_thread.get(), false,
+    while (xe::threading::Wait(cpu.host_thread.get(),
                                std::chrono::milliseconds(50)) ==
            xe::threading::WaitResult::kTimeout) {
       {
@@ -414,7 +412,7 @@ void GuestScheduler::Shutdown() {
   xe::cpu::backend::preempt_yield_handler = nullptr;
   xe::cpu::backend::spin_wait_release_handler = nullptr;
   if (watchdog_thread_) {
-    xe::threading::Wait(watchdog_thread_.get(), false);
+    xe::threading::Wait(watchdog_thread_.get());
     watchdog_thread_.reset();
   }
   // Waits out a racing EnsureIoWorker or EnsureIoTimer and stops later ones
@@ -422,17 +420,17 @@ void GuestScheduler::Shutdown() {
   std::call_once(io_once_, [] {});
   std::call_once(io_timer_once_, [] {});
   if (io_timer_thread_) {
-    xe::threading::Wait(io_timer_thread_.get(), false);
+    xe::threading::Wait(io_timer_thread_.get());
     io_timer_thread_.reset();
   }
   // Before the leftover fibers are reclaimed, so no worker still writes into a
   // parked fiber's stack.
   if (io_thread_) {
-    xe::threading::Wait(io_thread_.get(), false);
+    xe::threading::Wait(io_thread_.get());
     io_thread_.reset();
   }
   for (auto& thread : io_pool_threads_) {
-    xe::threading::Wait(thread.get(), false);
+    xe::threading::Wait(thread.get());
   }
   io_pool_threads_.clear();
   // Free calls no worker is left to run.
@@ -1325,7 +1323,7 @@ void GuestScheduler::EnsureIoWorker() {
 }
 
 bool GuestScheduler::CurrentThreadOffloadsBlockingCalls() {
-  if (!enabled() || !XThread::GetCurrentFiberThread()) {
+  if (!XThread::GetCurrentFiberThread()) {
     return false;
   }
   // The offloaded call can need the global critical region itself, and only
@@ -1334,7 +1332,7 @@ bool GuestScheduler::CurrentThreadOffloadsBlockingCalls() {
 }
 
 void GuestScheduler::WaitOnFence(xe::threading::Fence& fence) {
-  XThread* self = enabled() ? XThread::GetCurrentFiberThread() : nullptr;
+  XThread* self = XThread::GetCurrentFiberThread();
   if (!self) {
     fence.Wait();
     return;
@@ -1460,7 +1458,7 @@ void GuestScheduler::IoWorkerLoop() {
       }
     }
     if (!call) {
-      xe::threading::Wait(io_event_.get(), false);
+      xe::threading::Wait(io_event_.get());
       continue;
     }
     RunBlockingCall(call);
@@ -1964,13 +1962,12 @@ void GuestScheduler::RunLoop(int cpu_index) {
     }
     if (!have_blocked) {
       if (dispatched_any_.load()) {
-        xe::threading::Wait(cpu.ready_event.get(), false);
+        xe::threading::Wait(cpu.ready_event.get());
         cpu.parked.store(false);
         continue;
       }
       // Nothing has ever run, so poll instead of sleeping forever and say so.
-      xe::threading::Wait(cpu.ready_event.get(), false,
-                          std::chrono::seconds(1));
+      xe::threading::Wait(cpu.ready_event.get(), std::chrono::seconds(1));
       cpu.parked.store(false);
       bool warned = false;
       if (!dispatched_any_.load() &&
@@ -1984,7 +1981,7 @@ void GuestScheduler::RunLoop(int cpu_index) {
     now = Clock::QueryHostUptimeMillis();
     uint64_t due = cpu.next_timed_repoll_ms;
     uint64_t sleep_ms = due > now ? due - now : 0;
-    xe::threading::Wait(cpu.ready_event.get(), false,
+    xe::threading::Wait(cpu.ready_event.get(),
                         std::chrono::milliseconds(sleep_ms));
     cpu.parked.store(false);
     stats_.idle_wakes.fetch_add(1, std::memory_order_relaxed);
@@ -2338,12 +2335,32 @@ std::string FormatGuestCallers(XThread* thread) {
 }
 }  // namespace
 
+void GuestScheduler::ReportStateOnStop() {
+  if (!started_.load() || stopped_.load() ||
+      !xe::logging::ShouldLog(xe::LogLevel::Debug)) {
+    return;
+  }
+  XELOGD("GuestScheduler: state as the title stops:");
+  LogFiberStates(xe::LogLevel::Debug);
+}
+
 void GuestScheduler::ReportNoProgress() {
   XELOGW(
       "GuestScheduler: no guest frame presented in {} watchdog ticks while the "
       "dispatch threads keep switching. Every fiber below is waiting on "
       "something none of them is producing:",
       no_progress_ticks_);
+  LogFiberStates(xe::LogLevel::Warning);
+}
+
+void GuestScheduler::LogFiberStates(xe::LogLevel level) {
+  const char prefix = level == xe::LogLevel::Warning
+                          ? xe::logging::kPrefixCharWarning
+                          : xe::logging::kPrefixCharDebug;
+  auto log = [level, prefix](std::string_view format, const auto&... args) {
+    xe::logging::AppendLogLineFormat(xe::LogSrc::Uncategorized, level, prefix,
+                                     format, args...);
+  };
   uint64_t now_ms = Clock::QueryHostUptimeMillis();
   std::lock_guard<std::mutex> lock(lock_);
   for (int i = 0; i < kMaxCpus; ++i) {
@@ -2351,8 +2368,7 @@ void GuestScheduler::ReportNoProgress() {
     if (XThread* running = cpu.current_thread) {
       auto* context = running->thread_state()->context();
       auto* kpcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
-      XELOGW(
-          "  CPU {} running tid={:08X} '{}' prio={} last_safepoint={:08X} "
+      log("  CPU {} running tid={:08X} '{}' prio={} last_safepoint={:08X} "
           "lr={:08X} irql={} preempt_requested={} ready_summary={:#x}",
           i, running->thread_id(), running->thread_name(),
           ClampPriority(running->priority()),
@@ -2360,7 +2376,7 @@ void GuestScheduler::ReportNoProgress() {
           uint32_t(kpcr->current_irql), uint32_t(context->preempt_requested),
           cpu.ready_summary.load());
     } else {
-      XELOGW("  CPU {} idle, ready_summary={:#x}", i, cpu.ready_summary.load());
+      log("  CPU {} idle, ready_summary={:#x}", i, cpu.ready_summary.load());
     }
     // Parked fibers are the interesting half: the cycle is whatever they are
     // all waiting for.
@@ -2373,8 +2389,7 @@ void GuestScheduler::ReportNoProgress() {
       int64_t due_in = links.wait_deadline_ms
                            ? int64_t(links.wait_deadline_ms) - int64_t(now_ms)
                            : -1;
-      XELOGW(
-          "    blocked tid={:08X} '{}' last_safepoint={:08X} lr={:08X} on {} "
+      log("    blocked tid={:08X} '{}' last_safepoint={:08X} lr={:08X} on {} "
           "obj={} guest={:08X} wait={} gated={} alertable={} epoch={} "
           "deadline_in_ms={} suspend={} callers={}",
           t->thread_id(), t->thread_name(),
@@ -2387,8 +2402,7 @@ void GuestScheduler::ReportNoProgress() {
     for (XThread* t = cpu.suspended_head; t;
          t = t->scheduler_links().ready_next) {
       auto* context = t->thread_state()->context();
-      XELOGW(
-          "    suspended tid={:08X} '{}' kthread={:08X} last_safepoint={:08X} "
+      log("    suspended tid={:08X} '{}' kthread={:08X} last_safepoint={:08X} "
           "lr={:08X} suspend={} callers={}",
           t->thread_id(), t->thread_name(), t->guest_object(),
           uint32_t(context->last_safepoint_pc), uint32_t(context->lr),
@@ -2400,8 +2414,7 @@ void GuestScheduler::ReportNoProgress() {
       for (XThread* t = cpu.ready_head[prio]; t;
            t = t->scheduler_links().ready_next) {
         auto* context = t->thread_state()->context();
-        XELOGW(
-            "    ready   tid={:08X} '{}' last_safepoint={:08X} lr={:08X} "
+        log("    ready   tid={:08X} '{}' last_safepoint={:08X} lr={:08X} "
             "prio={}",
             t->thread_id(), t->thread_name(),
             uint32_t(context->last_safepoint_pc), uint32_t(context->lr), prio);
@@ -2414,14 +2427,14 @@ void GuestScheduler::ReportNoProgress() {
   // points at the wake being lost instead of never sent.
   auto signals = XObject::RecentCooperativeSignals(64);
   if (signals.empty()) {
-    XELOGW("  recent cooperative signals: none recorded");
+    log("  recent cooperative signals: none recorded");
     return;
   }
-  XELOGW("  last {} cooperative signals (oldest first):", signals.size());
+  log("  last {} cooperative signals (oldest first):", signals.size());
   for (const auto& rec : signals) {
-    XELOGW("    #{} handle={:08X} type={} by_tid={:08X} lr={:08X} uptime_ms={}",
-           rec.seq, rec.handle, uint32_t(rec.type), rec.signaler_thread,
-           rec.signaler_lr, rec.uptime_ms);
+    log("    #{} handle={:08X} type={} by_tid={:08X} lr={:08X} uptime_ms={}",
+        rec.seq, rec.handle, uint32_t(rec.type), rec.signaler_thread,
+        rec.signaler_lr, rec.uptime_ms);
   }
 }
 
@@ -2438,7 +2451,7 @@ void GuestScheduler::WatchdogLoop() {
   while (!shutting_down_.load()) {
     if (period_us >= 1000) {
       // Event wait so Shutdown's Set is observed immediately.
-      xe::threading::Wait(watchdog_event_.get(), false,
+      xe::threading::Wait(watchdog_event_.get(),
                           std::chrono::milliseconds(period_us / 1000));
     } else {
       // Wait only takes milliseconds, so a sub-millisecond period sleeps

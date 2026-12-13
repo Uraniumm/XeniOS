@@ -381,10 +381,14 @@ dword_result_t XamGetCachedTitleName_entry(dword_t title_id,
   std::u16string title_name = xe::to_utf16(
       kernel_state()->emulator()->game_info_database()->GetTitleName());
 
-  xe::string_util::copy_and_swap_truncating(title_name_ptr, title_name,
-                                            title_name.size() + 1);
-
-  *title_name_length_ptr = title_name.size() + 1;
+  // The cache keeps 22 characters, and a longer name or a smaller buffer is
+  // cut short without an error.
+  constexpr uint32_t kCachedTitleNameCount = 23;
+  const uint32_t buffer_count =
+      std::min<uint32_t>(*title_name_length_ptr, kCachedTitleNameCount);
+  const size_t copied = xe::string_util::copy_and_swap_truncating(
+      title_name_ptr, title_name, buffer_count);
+  *title_name_length_ptr = static_cast<uint32_t>(copied + 1);
 
   return X_ERROR_SUCCESS;
 }
@@ -445,10 +449,68 @@ dword_result_t XamGetSystemVersion_entry() {
 }
 DECLARE_XAM_EXPORT1(XamGetSystemVersion, kNone, kImplemented);
 
+// Dynamic actions are buttons a title adds to gamercards in the guide. No
+// gamercard is ever shown so the actions aren't kept and none is ever pressed.
 void XCustomRegisterDynamicActions_entry() {
-  // ???
+  kernel_state()->xam_state()->dynamic_actions_registered_ = true;
 }
 DECLARE_XAM_EXPORT1(XCustomRegisterDynamicActions, kNone, kStub);
+
+void XCustomUnregisterDynamicActions_entry() {
+  kernel_state()->xam_state()->dynamic_actions_registered_ = false;
+}
+DECLARE_XAM_EXPORT1(XCustomUnregisterDynamicActions, kNone, kStub);
+
+dword_result_t XCustomSetDynamicActions_entry(dword_t user_index, qword_t xuid,
+                                              lpvoid_t actions,
+                                              word_t action_count) {
+  if (action_count > 3) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  // Clearing the actions works without a registration.
+  if (user_index == XUserIndexNone || !xuid || !actions || !action_count) {
+    return X_ERROR_SUCCESS;
+  }
+  if (!kernel_state()->xam_state()->dynamic_actions_registered_) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT2(XCustomSetDynamicActions, kNone, kStub, kHighFrequency);
+
+dword_result_t XCustomGetLastActionPressEx_entry(lpdword_t user_index_ptr,
+                                                 lpdword_t action_id_ptr,
+                                                 lpqword_t xuid_ptr,
+                                                 lpvoid_t payload,
+                                                 lpword_t payload_size_ptr) {
+  if (user_index_ptr) {
+    *user_index_ptr = 0;
+  }
+  if (action_id_ptr) {
+    *action_id_ptr = 0;
+  }
+  if (xuid_ptr) {
+    *xuid_ptr = 0;
+  }
+  if (payload && payload_size_ptr) {
+    *payload_size_ptr = 0;
+  }
+  return X_ERROR_NO_DATA;
+}
+DECLARE_XAM_EXPORT1(XCustomGetLastActionPressEx, kNone, kStub);
+
+dword_result_t XCustomGetCurrentGamercard_entry(lpdword_t user_index_ptr,
+                                                lpqword_t xuid_ptr) {
+  if (!user_index_ptr || !xuid_ptr) {
+    return 0;
+  }
+  if (kernel_state()->xam_state()->dynamic_actions_registered_) {
+    *user_index_ptr = 0;
+  }
+  *xuid_ptr = 0;
+  return 0;
+}
+DECLARE_XAM_EXPORT1(XCustomGetCurrentGamercard, kNone, kStub);
 
 dword_result_t XGetAVPack_entry() {
   // Value from
@@ -691,8 +753,8 @@ static void StartTitle(XamModule::LoaderData& loader_data,
                               std::move(new_data), true, package_path);
     }).detach();
 
-    // Stop running guest code; RelaunchTitle terminates us. Suspend can
-    // return on POSIX, so park rather than fall through to spawn.
+    // Stop running guest code; RelaunchTitle terminates us. Suspend returns
+    // if the thread is resumed, so park rather than fall through to spawn.
     current_thread->Suspend(nullptr);
     // SpinYield parks a fiber, a host sleep would stall its dispatch thread.
     while (true) {
@@ -1399,7 +1461,7 @@ uint32_t XamAllocImpl(uint32_t flags, uint32_t size,
   uint32_t ptr = kernel_state()->memory()->SystemHeapAlloc(size);
   *out_ptr = ptr;
 
-  return X_ERROR_SUCCESS;
+  return ptr ? X_ERROR_SUCCESS : 0x8007000E;
 }
 
 dword_result_t XamAlloc_entry(dword_t flags, dword_t size, lpdword_t out_ptr) {
@@ -1841,21 +1903,32 @@ DECLARE_XAM_EXPORT1(XamSetDvrStorage, kNone, kStub);
 // The guest address of a string in xam's common string table, or 0.
 static uint32_t LookupCommonString(uint32_t string_index) {
   static std::mutex lock;
-  std::lock_guard<std::mutex> guard(lock);
   auto& table = kernel_state()->xam_state()->common_string_table_;
+  std::unique_lock<std::mutex> guard(lock);
   if (!table) {
+    // The load can wait on the loader lock, which a guest thread mustn't do
+    // holding a host mutex. A caller that loses the race drops its reference.
+    guard.unlock();
     // They're in the xam section of the system UI skin.
     constexpr std::string_view kSkinPath = "\\SystemRoot\\huduiskin.xex";
     uint32_t loaded = 0;
     object_ref<XModule> skin;
-    if (xboxkrnl::xeXexLoadImage(kSkinPath)) {
+    const uint32_t hmodule = xboxkrnl::xeXexLoadImage(kSkinPath);
+    if (hmodule) {
       skin = kernel_state()->GetModule(kSkinPath, true);
     }
     if (!skin ||
         XFAILED(LoadXuiStringTable(*skin, "xam", "xamstrings.xus", &loaded))) {
       XELOGW("LookupCommonString: no xam string table to read");
     }
-    table = loaded;
+    guard.lock();
+    if (!table) {
+      table = loaded;
+    } else if (hmodule) {
+      guard.unlock();
+      xboxkrnl::xeXexUnloadImage(hmodule);
+      guard.lock();
+    }
   }
   return *table ? LookupXuiStringTable(*table, string_index) : 0;
 }

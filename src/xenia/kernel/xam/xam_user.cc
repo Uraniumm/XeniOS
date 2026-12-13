@@ -19,6 +19,7 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/live_friends.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/user_settings.h"
 #include "xenia/kernel/xam/xam_live_social.h"
@@ -946,23 +947,24 @@ dword_result_t XamReadTile_entry(dword_t tile_type, dword_t title_id,
                                  lpdword_t output_ptr,
                                  lpdword_t buffer_size_ptr,
                                  pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  // The console reads through it unchecked.
+  if (!buffer_size_ptr) {
+    return X_ERROR_FUNCTION_FAILED;
+  }
+
   auto user = kernel_state()->xam_state()->GetUserProfile(user_index);
   if (!user) {
     user = kernel_state()->xam_state()->GetUserProfile(item_id);
-    if (!user) {
-      return X_ERROR_INVALID_PARAMETER;
-    }
-  }
-
-  if (!buffer_size_ptr) {
-    return X_ERROR_INVALID_PARAMETER;
   }
 
   auto run = [=](uint32_t& extended_error, uint32_t& length) {
-    std::span<const uint8_t> tile =
-        kernel_state()->xam_state()->user_tracker()->GetIcon(
-            user->xuid(), title_id, static_cast<XTileType>(tile_type.value()),
-            item_id);
+    // Without a user the console only searches caches that aren't kept here.
+    std::span<const uint8_t> tile;
+    if (user) {
+      tile = kernel_state()->xam_state()->user_tracker()->GetIcon(
+          user->xuid(), title_id, static_cast<XTileType>(tile_type.value()),
+          item_id);
+    }
 
     auto result = X_ERROR_SUCCESS;
 
@@ -970,17 +972,20 @@ dword_result_t XamReadTile_entry(dword_t tile_type, dword_t title_id,
       result = X_ERROR_FILE_NOT_FOUND;
     }
 
+    // The buffer's size in, the tile's out.
+    const uint32_t buffer_size = *buffer_size_ptr;
     *buffer_size_ptr = static_cast<uint32_t>(tile.size());
 
-    if (output_ptr) {
+    if (output_ptr && buffer_size >= tile.size()) {
       memcpy(output_ptr, tile.data(), tile.size());
-    } else {
+    } else if (result == X_ERROR_SUCCESS) {
       result = X_ERROR_INSUFFICIENT_BUFFER;
     }
 
+    // Every failure is ERROR_FUNCTION_FAILED, the extended error says why.
     extended_error = X_HRESULT_FROM_WIN32(result);
     length = 0;
-    return result;
+    return result ? X_ERROR_FUNCTION_FAILED : X_ERROR_SUCCESS;
   };
 
   if (!overlapped_ptr) {
@@ -1621,11 +1626,25 @@ dword_result_t XamGetLastActiveUserData_entry(lpqword_t data_ptr) {
 }
 DECLARE_XAM_EXPORT1(XamGetLastActiveUserData, kUserProfiles, kImplemented);
 
-// Tokens are only handed out once XampXAuthStartup has started XAuth, which
-// needs a profile signed in to LIVE and never succeeds here. A request that
-// gets past its argument checks fails with ERROR_NOT_READY.
 constexpr uint32_t kXamTokenMaxAppliesToLength = 0x400;
 constexpr X_RESULT kErrorBufferOverflow = 0x6F;
+
+// A token and the data its pointer leads to share one allocation.
+struct X_XAM_TOKEN {
+  xe::be<uint32_t> type;
+  xe::be<uint32_t> data_length;
+  xe::be<uint32_t> data_ptr;
+};
+static_assert_size(X_XAM_TOKEN, 0xC);
+
+// No service issues tokens so every request gets this one.
+constexpr std::string_view kPlaceholderToken = "MOCK_XBOX_STS_TOKEN";
+
+static bool XAuthStarted() {
+  auto xam_state = kernel_state()->xam_state();
+  std::lock_guard<std::mutex> lock(xam_state->xauth_mutex_);
+  return xam_state->xauth_start_count_ > 0;
+}
 
 dword_result_t XamGetAppliesTo_entry(lpvoid_t url_ptr, dword_t url_length,
                                      lpdword_t token_ptr) {
@@ -1640,7 +1659,12 @@ dword_result_t XamGetAppliesTo_entry(lpvoid_t url_ptr, dword_t url_length,
       url.substr(slash, 2) != "//") {
     return kErrorBufferOverflow;
   }
-  return X_ERROR_NOT_READY;
+  if (!XAuthStarted()) {
+    return X_ERROR_NOT_READY;
+  }
+  // The title's relying parties aren't read so no URL maps to one.
+  *token_ptr = 0;
+  return X_ERROR_FUNCTION_FAILED;
 }
 DECLARE_XAM_EXPORT1(XamGetAppliesTo, kUserProfiles, kSketchy);
 
@@ -1657,7 +1681,53 @@ dword_result_t XamGetToken_entry(dword_t user_index, lpvoid_t applies_to_ptr,
     return kErrorBufferOverflow;
   }
   // This fails before anything is queued and leaves the overlapped alone.
-  return X_ERROR_NOT_READY;
+  if (!XAuthStarted()) {
+    return X_ERROR_NOT_READY;
+  }
+  // A token goes to a user signed in to Live, or to no user at all.
+  if (user_index != XUserIndexAny) {
+    if (user_index >= XUserMaxUserCount) {
+      return X_ERROR_INVALID_PARAMETER;
+    }
+    auto profile = kernel_state()->xam_state()->GetUserProfile(user_index);
+    if (!profile || profile->signin_state() !=
+                        static_cast<uint32_t>(SignInState::SignedInToLive)) {
+      return X_ERROR_NO_SUCH_USER;
+    }
+  }
+
+  XELOGI("XamGetToken: user {:X} asks for a token for {}",
+         static_cast<uint32_t>(user_index),
+         std::string_view(applies_to_ptr.as<const char*>(), applies_to_length));
+
+  const uint32_t token_out = token_ptr.guest_address();
+  auto run = [token_out](uint32_t& extended_error, uint32_t& length) {
+    auto memory = kernel_state()->memory();
+    const uint32_t header_size = sizeof(X_XAM_TOKEN);
+    const uint32_t data_length =
+        static_cast<uint32_t>(kPlaceholderToken.size());
+    const uint32_t token_address =
+        memory->SystemHeapAlloc(header_size + data_length + 1);
+    auto token = memory->TranslateVirtual<X_XAM_TOKEN*>(token_address);
+    token->type = 0;
+    token->data_length = data_length;
+    token->data_ptr = token_address + header_size;
+    auto data = memory->TranslateVirtual<char*>(token->data_ptr);
+    std::memcpy(data, kPlaceholderToken.data(), data_length);
+    data[data_length] = 0;
+    *memory->TranslateVirtual<xe::be<uint32_t>*>(token_out) = token_address;
+
+    extended_error = 0;
+    length = data_length;
+    return X_ERROR_SUCCESS;
+  };
+
+  if (!overlapped_ptr) {
+    uint32_t extended_error, length;
+    return run(extended_error, length);
+  }
+  kernel_state()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
+  return X_ERROR_IO_PENDING;
 }
 DECLARE_XAM_EXPORT1(XamGetToken, kUserProfiles, kSketchy);
 

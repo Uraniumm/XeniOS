@@ -34,12 +34,16 @@ DEFINE_bool(log_resolves, false,
             "GPU.Debug");
 
 DEFINE_bool(
-    resolve_resolution_scale_fill_half_pixel_offset, true,
+    resolve_resolution_scale_fill_half_pixel_offset, false,
     "When using resolution scaling, apply the hack that stretches the first "
     "surely covered host pixel in the left and top sides of render target "
-    "resolve areas to eliminate the gap caused by the half-pixel offset (this "
-    "is necessary for certain games to display the scene graphics).",
+    "resolve areas to eliminate the gap caused by the half-pixel offset. "
+    "Full-screen passes drawn as rectangles or single quads cover whole guest "
+    "pixels without it. It overwrites the resolved contents there, such as "
+    "saved depth.",
     "GPU");
+UPDATE_from_bool(resolve_resolution_scale_fill_half_pixel_offset, 2026, 12, 8,
+                 5, true);
 
 DEFINE_bool(
     depth_bias_shader_offset, false,
@@ -48,19 +52,6 @@ DEFINE_bool(
     "values that host fixed function depth bias cannot reproduce reliably."
     "This likely causes some minor performance penalty, but the cost should "
     "be minimal if only a small portion of the scene is affected.",
-    "GPU");
-
-DEFINE_bool(
-    window_offset_in_edram, true,
-    "Renders every tile of a predicated tiling frame at the same position as "
-    "the depth prepass by applying the window offset in EDRAM rather than "
-    "the viewport.\n"
-    "Fixes depth artifacts in the bottom tile of the screen. Disable this if "
-    "tiles start shifting or banding.\n"
-    "Works on every render target path. ROV and FSI apply it to every tile "
-    "since their pixel shaders directly address EDRAM and can offset sideways "
-    "or past the end of EDRAM, RTV and FBO keep sideways offsets, and tiles "
-    "that would run past the target, in the viewport.",
     "GPU");
 
 namespace xe {
@@ -88,6 +79,12 @@ bool IsRasterizationPotentiallyDone(const RegisterFile& regs,
   // have to rasterize so the extents can come back empty.
   if (regs.Get<reg::PA_SC_VIZ_QUERY>().kill_pix_post_hi_z &&
       !IsVIZSurveyDraw(regs)) {
+    return false;
+  }
+  // Quantization modes past 1 pixel (5, 6 and 7, at every rounding mode)
+  // rasterize nothing.
+  if (regs.Get<reg::PA_SU_VTX_CNTL>().quant_mode >
+      xenos::VertexQuantization::k_1) {
     return false;
   }
   if (primitive_polygonal) {
@@ -338,47 +335,30 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
   //
   // - Clipping is enabled:
   //
-  //   Drawing "as normal", primarily for the game world. Draws are clipped to
-  //   the (-w, -w, 0) ... (w, w, w) or (-w, -w, -w) ... (w, w, w) clip space.
+  //   Drawing "as normal", primarily for the game world. Draws are clipped in
+  //   Z to 0 <= z <= w or -w <= z <= w. In X and Y they're clipped to the
+  //   guard band (|x| <= PA_CL_GB_HORZ_CLIP_ADJ * w,
+  //   |y| <= PA_CL_GB_VERT_CLIP_ADJ * w) rather than to the viewport.
   //
   //   Ideally all offsets in pixels (window offset, half-pixel offset) are
   //   post-clip, and thus they would need to be applied via the host viewport
   //   (also the Direct3D 11.3 specification defines this as the correct way of
   //   reproducing the original Direct3D 9 half-pixel offset behavior).
   //
-  //   However, in reality, only WARP actually truly clips to -W...W, with the
-  //   viewport fractional offset actually accurately making samples outside the
-  //   fractional rectangle unable to be covered. AMD, Intel and Nvidia, in
-  //   Direct3D 12, all don't truly clip even a really huge primitive to -W...W.
-  //   Instead, primitives still overflow the fractional rectangle and cover
-  //   samples outside of it. The actual viewport scissor is floor(TopLeftX,
-  //   TopLeftY) ... floor(TopLeftX + Width, TopLeftY + Height), with flooring
-  //   and addition in float32 (with 0x3F7FFFFF TopLeftXY, or 1.0f - ULP, all
-  //   the samples in the top row / left column can be covered, while with
-  //   0x3F800000, or 1.0f, none of them can be).
-  //
-  //   We are reproducing the same behavior here - what would happen if we'd be
-  //   passing the guest values directly to Direct3D 12. Also, for consistency
-  //   across hardware and APIs (especially Vulkan with viewportSubPixelBits
-  //   being 0 rather than at least 8 on some devices - Arm Mali, Imagination
-  //   PowerVR), and for simplicity of math, and also for exact calculations in
-  //   bounds checking in validation layers of the host APIs, we are returning
-  //   integer viewport coordinates, handling the fractional offset in the
+  //   The host viewport covers the guard band, rounded to the guest pixels
+  //   whose centers are inside it, or 8192 guest pixels each way where X and
+  //   Y aren't clipped. For consistency across hardware and APIs
+  //   (especially Vulkan with viewportSubPixelBits being 0 rather than at
+  //   least 8 on some devices - Arm Mali, Imagination PowerVR), and for
+  //   simplicity of math, and also for exact calculations in bounds checking
+  //   in validation layers of the host APIs, we are returning integer
+  //   viewport coordinates, handling the fractional offset in the
   //   vertex shaders instead, via ndc_scale and ndc_offset - it shouldn't
   //   significantly affect precision that we will be doing the offsetting in
   //   W-scaled rather than W-divided units, the ratios of exponents involved in
   //   the calculations stay the same, and everything ends up being 16.8 anyway
   //   on most hardware, so small precision differences are very unlikely to
   //   affect coverage.
-  //
-  // FIXME(Triang3l): Overestimate or more properly round the viewport scissor
-  // boundaries if this flooring causes gaps on the bottom / right side in real
-  // games if any are found using fractional viewport coordinates. Viewport
-  // scissoring is not an inherent result of the viewport scale / offset, these
-  // are used merely for transformation of coordinates; rather, it's done by
-  // intersecting the viewport and scissor rectangles in the guest driver and
-  // writing the common portion to PA_SC_WINDOW_SCISSOR, so how the scissor is
-  // computed for a fractional viewport is entirely up to the guest.
   //
   //   Even though Xbox 360 games are designed for Direct3D, with 0...W range of
   //   Z in clip space, the GPU also allows -W...W. Since Xenia is not targeting
@@ -476,6 +456,8 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
     offset_add_xy[0] += 0.5f;
     offset_add_xy[1] += 0.5f;
   }
+  // The guard band is around the offset in guest pixels.
+  float clip_offset_add_xy[] = {offset_add_xy[0], offset_add_xy[1]};
   // Only scale the whole pixel part of the viewport offset. Keep the Xenos
   // sample offset in host pixels since programmed sample positions don't scale
   // (see kXenosSamplePositions2x).
@@ -556,10 +538,10 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
 
     // XY.
     for (uint32_t i = 0; i < 2; ++i) {
-      // With resolution scaling, do all viewport XY scissoring in guest pixels
-      // if fractional and for the half-pixel offset - we treat guest pixels as
-      // a whole, and also the half-pixel offset would be irreversible in guest
-      // vertices if we did flooring in host pixels.
+      // With resolution scaling, do all XY clipping in guest pixels if
+      // fractional and for the half-pixel offset - we treat guest pixels as a
+      // whole and the half-pixel offset would also be irreversible in guest
+      // vertices if we rounded in host pixels.
       //
       // The start may be negative, down to -max, instead of being cropped at
       // 0. With a window offset (predicated tiling in 4D5307DF draws its
@@ -574,12 +556,24 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
       float scale_axis = scale_xy[i];
       float scale_axis_abs = std::abs(scale_xy[i]);
       float axis_max_unscaled_float = float(xy_max_unscaled[i]);
-      int32_t axis_1_int = int32_t(std::floor(xe::clamp_float(
-          offset_axis + scale_axis_abs, 0.0f, axis_max_unscaled_float)));
-      int32_t axis_0_int = int32_t(std::floor(
-          xe::clamp_float(offset_axis - scale_axis_abs,
-                          float(axis_1_int) - axis_max_unscaled_float,
-                          axis_max_unscaled_float)));
+      // X and Y are clipped at the guard band, not at the viewport. Keep the
+      // guest pixels whose centers are inside it.
+      float clip_offset_axis = offset_base_xy[i] + clip_offset_add_xy[i];
+      float clip_axis_abs = float(xenos::kTexture2DCubeMaxWidthHeight);
+      if (!args->xy_unclipped) {
+        float guard_band_axis =
+            i ? args->PA_CL_GB_VERT_CLIP_ADJ : args->PA_CL_GB_HORZ_CLIP_ADJ;
+        clip_axis_abs =
+            xe::clamp_float(scale_axis_abs * guard_band_axis, 0.0f,
+                            float(xenos::kTexture2DCubeMaxWidthHeight));
+      }
+      int32_t axis_1_int = int32_t(
+          std::ceil(xe::clamp_float(clip_offset_axis + clip_axis_abs - 0.5f,
+                                    0.0f, axis_max_unscaled_float)));
+      int32_t axis_0_int = int32_t(
+          std::ceil(xe::clamp_float(clip_offset_axis - clip_axis_abs - 0.5f,
+                                    float(axis_1_int) - axis_max_unscaled_float,
+                                    axis_max_unscaled_float)));
       uint32_t axis_extent_int =
           axis_1_int > 0 ? uint32_t(axis_1_int - axis_0_int) : 0;
       viewport_info_out.xy_offset[i] =
@@ -605,7 +599,7 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
                            (float(axis_0_int) + axis_extent_rounded * 0.5f)) *
                           2.0f / axis_extent_rounded;
       } else {
-        // Empty viewport (everything outside the viewport scissor).
+        // Empty viewport (nothing inside the guard band).
         ndc_scale_axis = 1.0f;
         ndc_offset_axis = 0.0f;
       }
@@ -699,8 +693,8 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
       }
     }
     if (args->depth_clamped) {
-      // Unclipped Z is clamped to 0...1 after the viewport transform, not to
-      // the viewport's Z range.
+      // The depth is clamped to 0...1 after the viewport transform, not to the
+      // viewport's Z range.
       z_min = 0.0f;
       z_max = 1.0f;
       ndc_scale[2] = scale_z;
@@ -741,6 +735,68 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
     viewport_info_out.ndc_offset[i] = ndc_offset[i];
   }
 }
+
+bool IsDiscardBandCulledWithCullDistances(const RegisterFile& regs,
+                                          bool cull_distances_supported) {
+  auto pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
+  if (!cull_distances_supported || !ArePrimitivesClipped(regs) ||
+      pa_cl_vte_cntl.vtx_xy_fmt || !pa_cl_vte_cntl.vtx_w0_fmt ||
+      xe::bit_count(regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena) + 1 + 4 > 8) {
+    return false;
+  }
+  auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  if (!IsPrimitivePolygonal(regs) ||
+      (pa_su_sc_mode_cntl.poly_mode == xenos::PolygonModeEnable::kDualMode &&
+       (pa_su_sc_mode_cntl.polymode_front_ptype !=
+            xenos::PolygonType::kTriangles ||
+        pa_su_sc_mode_cntl.polymode_back_ptype !=
+            xenos::PolygonType::kTriangles))) {
+    // Point sprites and lines, also polygons drawn as them, reach past their
+    // vertices.
+    return true;
+  }
+  // The band is a window rectangle. Nothing with every vertex past it covers a
+  // pixel center in the scissor if it covers the scissor.
+  Scissor scissor;
+  GetScissor(regs, scissor, false);
+  if (!scissor.extent[0] || !scissor.extent[1]) {
+    return false;
+  }
+  auto pa_sc_window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+  bool window_offset = pa_su_sc_mode_cntl.vtx_window_offset_enable;
+  float scale[] = {
+      pa_cl_vte_cntl.vport_x_scale_ena
+          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE)
+          : 1.0f,
+      pa_cl_vte_cntl.vport_y_scale_ena
+          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE)
+          : 1.0f,
+  };
+  float offset[] = {
+      (pa_cl_vte_cntl.vport_x_offset_ena
+           ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET)
+           : 0.0f) +
+          (window_offset ? float(pa_sc_window_offset.window_x_offset) : 0.0f),
+      (pa_cl_vte_cntl.vport_y_offset_ena
+           ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET)
+           : 0.0f) +
+          (window_offset ? float(pa_sc_window_offset.window_y_offset) : 0.0f),
+  };
+  float discard_adj[] = {
+      regs.Get<float>(XE_GPU_REG_PA_CL_GB_HORZ_DISC_ADJ),
+      regs.Get<float>(XE_GPU_REG_PA_CL_GB_VERT_DISC_ADJ),
+  };
+  for (uint32_t i = 0; i < 2; ++i) {
+    float extent = std::abs(scale[i]) * discard_adj[i];
+    // Written to be true for NaN.
+    if (!(float(scissor.offset[i]) >= offset[i] - extent &&
+          float(scissor.offset[i] + scissor.extent[i]) <= offset[i] + extent)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 template <bool clamp_to_surface_pitch>
 static inline void GetScissorTmpl(const RegisterFile& XE_RESTRICT regs,
                                   Scissor& XE_RESTRICT scissor_out,
@@ -942,9 +998,6 @@ int32_t GetWindowOffsetTiles(const RegisterFile& XE_RESTRICT regs,
                              bool host_render_targets_used,
                              bool& kept_in_viewport_out) {
   kept_in_viewport_out = false;
-  if (!cvars::window_offset_in_edram) {
-    return 0;
-  }
 
   auto pa_sc_window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
   int32_t window_x_offset = pa_sc_window_offset.window_x_offset;
@@ -1193,17 +1246,69 @@ void AddMemExportRanges(const RegisterFile& regs, const Shader& shader,
   uint32_t float_constants_base = shader.type() == xenos::ShaderType::kVertex
                                       ? regs.Get<reg::SQ_VS_CONST>().base
                                       : regs.Get<reg::SQ_PS_CONST>().base;
-  for (uint32_t constant_index : shader.memexport_stream_constants()) {
-    xenos::xe_gpu_memexport_stream_t stream =
-        regs.GetMemExportStream(float_constants_base + constant_index);
-    // Safety checks for stream constants potentially not set up if the export
-    // isn't done on the control flow path taken by the shader (not checking the
-    // Y component because the index is more likely to be constructed
-    // arbitrarily).
-    // The hardware validates the upper bits of eA according to the
-    // IPR2015-00325 sequencer specification.
-    if (stream.const_0x1 != 0x1 || stream.const_0x4b0 != 0x4B0 ||
-        stream.const_0x96 != 0x96 || !stream.index_count) {
+  const std::vector<Shader::MemExportAddressStep>& steps =
+      shader.memexport_address_steps();
+  if (!is_r0_x_vertex_index || steps.empty()) {
+    for (uint32_t constant_index : shader.memexport_stream_constants()) {
+      AddMemExportStreamRange(regs, float_constants_base + constant_index, 0,
+                              UINT32_MAX, ranges_out);
+    }
+    return;
+  }
+
+  // Follow the eA calculations with the vertex indices of the draw as a range.
+  MemExportAddressState state;
+  uint32_t vertex_index_min, vertex_index_max;
+  bool is_every_vertex_index_drawn =
+      GetVertexIndexRange(regs, vertex_index_min, vertex_index_max);
+  state.registers[0][0].low = float(vertex_index_min);
+  state.registers[0][0].high = float(vertex_index_max);
+  if (is_every_vertex_index_drawn) {
+    SetShaderValueRangeLinear(state.registers[0][0], 1.0, 0.0);
+  }
+  // eM# is written to the element # after the one at the index.
+  uint32_t eM_first;
+  xe::bit_scan_forward(eM_written, &eM_first);
+  uint32_t eM_last = xe::log2_floor(eM_written);
+  for (const Shader::MemExportAddressStep& step : steps) {
+    if (!step.is_alu) {
+      int32_t unknown_register_first = int32_t(step.unknown_register);
+      int32_t unknown_register_last = unknown_register_first;
+      xenos::LoopConstant loop_constant;
+      loop_constant.value = 0;
+      uint32_t iteration_count = 1;
+      if (step.unknown_loop_constant != UINT32_MAX) {
+        loop_constant.value = regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00 +
+                                   step.unknown_loop_constant];
+        iteration_count = loop_constant.count;
+      }
+      int32_t loop_address = int32_t(loop_constant.start);
+      for (uint32_t i = 0; i < iteration_count;
+           ++i, loop_address += loop_constant.step) {
+        if (step.unknown_loop_constant != UINT32_MAX) {
+          // The host clamps to the registers it has, which may be more than
+          // the shader addresses statically.
+          int32_t register_bound =
+              int32_t(shader.register_static_address_bound());
+          int32_t relative_register =
+              int32_t(step.unknown_register) + loop_address;
+          unknown_register_last =
+              std::clamp(relative_register, int32_t(0),
+                         int32_t(xenos::kMaxShaderTempRegisters) - 1);
+          unknown_register_first =
+              relative_register < register_bound
+                  ? unknown_register_last
+                  : std::max(register_bound - 1, int32_t(0));
+        }
+        for (int32_t j = unknown_register_first; j <= unknown_register_last;
+             ++j) {
+          for (uint32_t k = 0; k < 4; ++k) {
+            if (step.unknown_components & (1 << k)) {
+              state.registers[j][k] = ShaderValueRange();
+            }
+          }
+        }
+      }
       continue;
     }
     const FormatInfo& format_info =
@@ -1247,9 +1352,90 @@ void AddMemExportRanges(const RegisterFile& regs, const Shader& shader,
         break;
       }
     }
-    // Add a new range if haven't expanded an existing one.
-    if (!range_reused) {
-      ranges_out.emplace_back(stream_base_address_dwords, stream_size_bytes);
+    ShaderValueRange scalar_value;
+    if (step.alu_scalar) {
+      scalar_value =
+          GetAluScalarResultRange(regs, float_constants_base, state, alu);
+    }
+
+    if (step.stream_constant != UINT32_MAX) {
+      // An export is done for an index in Y that is 2^23 plus a 23-bit integer.
+      const ShaderValueRange& index_value = vector_values[1];
+      float first_value = 0x1p23f, last_value = 0x1p24f - 1.0f;
+      if (index_value.is_known()) {
+        first_value = std::max(std::ceil(index_value.low), first_value);
+        last_value = std::min(std::floor(index_value.high), last_value);
+      }
+      if (first_value <= last_value) {
+        uint32_t stream_constant_index =
+            float_constants_base + step.stream_constant;
+        uint32_t element_size_bytes = AddMemExportStreamRange(
+            regs, stream_constant_index,
+            uint32_t(first_value) - (UINT32_C(1) << 23) + eM_first,
+            uint32_t(last_value) - (UINT32_C(1) << 23) + eM_last, ranges_out);
+        // Every byte of the range is written if this is the only export, each
+        // vertex index does it for the stream as it is in the constant and the
+        // elements of one index reach those of the next. The elements also
+        // have to be whole dwords, as smaller ones are stored into the dwords
+        // read around them. The shader wraps addresses past the end of the
+        // physical memory.
+        uint32_t eM_count = eM_last - eM_first + 1;
+        auto is_range_in_physical_memory = [&]() {
+          const MemExportRange& range = ranges_out.back();
+          uint32_t range_last =
+              (range.base_address_dwords << 2) + range.size_bytes - 1;
+          return xenos::CpuToGpu(range_last) == range_last;
+        };
+        auto is_stream_component = [&](uint32_t component) {
+          const ShaderValueRange& value = vector_values[component];
+          return value.low == value.high &&
+                 value.low ==
+                     regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_000_X +
+                                     stream_constant_index * 4 + component);
+        };
+        // The ends of the range may be beyond what the linear function has.
+        double index_at_min = index_value.index_factor * vertex_index_min +
+                              index_value.index_offset;
+        double index_at_max = index_value.index_factor * vertex_index_max +
+                              index_value.index_offset;
+        if (is_range_fully_written_out && is_only_range &&
+            shader.is_memexport_unconditional() && element_size_bytes &&
+            !(element_size_bytes & 3) && is_range_in_physical_memory() &&
+            eM_written == ((UINT32_C(1) << eM_count) - 1) << eM_first &&
+            index_value.is_index_linear &&
+            std::abs(index_value.index_factor) <= double(eM_count) &&
+            double(index_value.low) == std::min(index_at_min, index_at_max) &&
+            double(index_value.high) == std::max(index_at_min, index_at_max) &&
+            index_value.low >= 0x1p23f && index_value.high < 0x1p24f &&
+            is_stream_component(0) && is_stream_component(2) &&
+            is_stream_component(3)) {
+          *is_range_fully_written_out = true;
+        }
+      }
+    } else if (vector_result.storage_target ==
+               InstructionStorageTarget::kRegister) {
+      for (uint32_t i = 0; i < 4; ++i) {
+        if (step.alu_vector_components & (1 << i)) {
+          state.registers[vector_result.storage_index][i] = vector_values[i];
+        }
+      }
+    }
+    if (step.alu_scalar) {
+      if (alu.scalar_opcode != ucode::AluScalarOpcode::kRetainPrev) {
+        state.ps = scalar_value;
+      }
+      const InstructionResult& scalar_result = alu.scalar_result;
+      if (scalar_result.storage_target == InstructionStorageTarget::kRegister) {
+        if (scalar_result.is_clamped) {
+          scalar_value = SaturateShaderValueRange(scalar_value);
+        }
+        uint32_t scalar_write_mask = scalar_result.GetUsedWriteMask();
+        for (uint32_t i = 0; i < 4; ++i) {
+          if (scalar_write_mask & (1 << i)) {
+            state.registers[scalar_result.storage_index][i] = scalar_value;
+          }
+        }
+      }
     }
   }
 }

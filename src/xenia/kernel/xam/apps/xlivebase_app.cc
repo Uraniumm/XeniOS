@@ -9,7 +9,23 @@
 
 #include "xenia/kernel/xam/apps/xlivebase_app.h"
 
+#include <algorithm>
+#include <cstring>
+#include <future>
+#include <memory>
+#include <span>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
 #include "xenia/base/logging.h"
+#include "xenia/base/string.h"
+#include "xenia/base/utf8.h"
+#include "xenia/emulator.h"
+#include "xenia/kernel/xam/live_friends.h"
+#include "xenia/kernel/xam/user_profile.h"
+#include "xenia/kernel/xam/xam_live.h"
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/base/string.h"
 #include "xenia/kernel/util/xfiletime.h"
@@ -18,6 +34,8 @@
 #include "xenia/kernel/xam/xam_live_social.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xenumerator.h"
+#include "xenia/kernel/xthread.h"
+#include "xenia/net/live_directory.h"
 
 #include <algorithm>
 #include <cstring>
@@ -370,17 +388,12 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message,
       // The request is XMessageEnumerate, its arguments at buffer_length.
       return XMessageEnumerate(memory_, buffer_length);
     }
-    case 0x00058037: {
-      XELOGD("XPresenceInitialize({:08X}, {:08X})", buffer_ptr, buffer_length);
-      return X_E_SUCCESS;
-    }
-    case 0x00058046: {
-      // Required to be successful for 4D530910 to detect signed-in profile
-      // Doesn't seem to set anything in the given buffer, probably only takes
-      // input
-      XELOGD("XLiveBaseUnk58046({:08X}, {:08X}) unimplemented", buffer_ptr,
+    case 0x00058037:
+    case 0x00058046:
+    case 0x00058056: {
+      XELOGD("XPresenceInitialize({:08X}, {:08X}, {:08X})", message, buffer_ptr,
              buffer_length);
-      return X_E_SUCCESS;
+      return XPresenceInitialize(buffer_length);
     }
     case 0x00058017: {
       // GetNextSequenceMessage: the next presence message's sequence number
@@ -542,23 +555,19 @@ X_HRESULT XLiveBaseApp::XInviteGetAcceptedInfo(uint32_t args_ptr) {
 }
 
 X_HRESULT XLiveBaseApp::XFriendsCreateEnumerator(uint32_t args_ptr) {
-  if (!args_ptr) {
+  const uint32_t buffer_size_ptr = Argument(args_ptr, 3);
+  const uint32_t handle_ptr = Argument(args_ptr, 4);
+  if (!Argument(args_ptr, 0) || !Argument(args_ptr, 1) ||
+      !Argument(args_ptr, 2) || !buffer_size_ptr || !handle_ptr) {
     return X_E_INVALIDARG;
   }
-  const auto args =
-      memory_->TranslateVirtual<X_CREATE_FRIENDS_ENUMERATOR*>(args_ptr);
-  const uint32_t user_index_ptr =
-      static_cast<uint32_t>(args->user_index.argument_value_ptr);
-  const uint32_t starting_index_ptr =
-      static_cast<uint32_t>(args->friends_starting_index.argument_value_ptr);
-  const uint32_t amount_ptr =
-      static_cast<uint32_t>(args->friends_amount.argument_value_ptr);
-  const uint32_t buffer_size_ptr =
-      static_cast<uint32_t>(args->buffer_size_ptr.argument_value_ptr);
-  const uint32_t handle_ptr =
-      static_cast<uint32_t>(args->handle_ptr.argument_value_ptr);
-  if (!user_index_ptr || !starting_index_ptr || !amount_ptr ||
-      !buffer_size_ptr || !handle_ptr) {
+  // Some titles use the handle even when this fails.
+  xe::store_and_swap<uint32_t>(memory_->TranslateVirtual(handle_ptr), 0);
+  const uint32_t user_index = ArgumentValue(args_ptr, 0);
+  const uint32_t starting_index = ArgumentValue(args_ptr, 1);
+  const uint32_t amount = ArgumentValue(args_ptr, 2);
+  if (starting_index >= kFriendsLimit || amount > kFriendsLimit ||
+      !LiveXuid(kernel_state_, user_index)) {
     return X_E_INVALIDARG;
   }
 

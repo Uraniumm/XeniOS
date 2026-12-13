@@ -47,10 +47,6 @@ class XmaDecoder {
   uint32_t ReadRegister(uint32_t addr);
   void WriteRegister(uint32_t addr, uint32_t value);
 
-  bool is_paused() const { return paused_.load(std::memory_order_acquire); }
-  void Pause();
-  void Resume();
-
   void SignalWork() {
     if (work_event_) {
       work_event_->Set();

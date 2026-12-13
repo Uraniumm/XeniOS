@@ -32,6 +32,11 @@ if(WIN32)
     ${CMAKE_CURRENT_SOURCE_DIR}/main_resources.rc
     ${PROJECT_SOURCE_DIR}/src/xenia/base/app_win32.manifest
   )
+  # Files an .rc names in ICON statements aren't dependency-scanned.
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/main_resources.rc
+    PROPERTIES OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/assets/icon/icon.ico"
+  )
   if(XE_TARGET_X86_64)
     # main_init runs the AVX feature check — it must itself not use AVX.
     set_source_files_properties(
@@ -87,7 +92,6 @@ target_link_libraries(xenia-app PRIVATE
   xxhash
   xenia-app-discord
   xenia-apu-sdl
-  xenia-debug-ui
   xenia-helper-sdl
   xenia-hid-sdl
 )
@@ -109,7 +113,6 @@ endif()
 if(WIN32)
   target_link_libraries(xenia-app PRIVATE
     xenia-apu-xaudio2
-    xenia-debug-gdb
     xenia-gpu-d3d12
     xenia-hid-keyboard
     xenia-ui-d3d12
@@ -177,12 +180,17 @@ elseif(APPLE)
     GENERATED TRUE
     MACOSX_PACKAGE_LOCATION Resources)
 
+  # CI sets XE_BUILD_VERSION for releases.
+  set(_xe_app_version "$ENV{XE_BUILD_VERSION}")
+  if(_xe_app_version STREQUAL "")
+    set(_xe_app_version "1.0")
+  endif()
   set_target_properties(xenia-app PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist"
     MACOSX_BUNDLE_BUNDLE_NAME "Xenia-edge"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.xenia.edge"
-    MACOSX_BUNDLE_BUNDLE_VERSION "1"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${_xe_app_version}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${_xe_app_version}"
     MACOSX_BUNDLE_ICON_FILE "AppIcon.icns")
 
   target_link_options(xenia-app PRIVATE

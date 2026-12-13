@@ -287,30 +287,12 @@ dword_result_t NtSuspendThread_entry(dword_t handle,
     if (thread->type() == XObject::Type::Thread) {
       auto current_pcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
 
-#if XE_PLATFORM_WIN32
       if (current_pcr->prcb_data.current_thread == thread->guest_object() ||
           !thread->guest_object<X_KTHREAD>()->terminated) {
         result = thread->Suspend(&suspend_count);
       } else {
         return X_STATUS_THREAD_IS_TERMINATING;
       }
-#else
-      // Handle self-suspension specially to avoid deadlock.
-      if (!thread->guest_object<X_KTHREAD>()->terminated) {
-        bool is_self_suspend =
-            (current_pcr->prcb_data.current_thread == thread->guest_object());
-
-        if (is_self_suspend) {
-          XELOGD("Thread {:X} self-suspending", thread->handle());
-          result = thread->SelfSuspend(&suspend_count);
-          XELOGD("Thread {:X} resumed", thread->handle());
-        } else {
-          result = thread->Suspend(&suspend_count);
-        }
-      } else {
-        return X_STATUS_THREAD_IS_TERMINATING;
-      }
-#endif
     } else {
       return X_STATUS_OBJECT_TYPE_MISMATCH;
     }
@@ -522,7 +504,7 @@ DECLARE_XBOXKRNL_EXPORT3(KeDelayExecutionThread, kThreading, kImplemented,
 dword_result_t NtYieldExecution_entry() {
   SCOPE_profile_cpu_i("guestsync", "NtYieldExecution");
   xeProcessKernelApcs(nullptr);
-  if (GuestScheduler::enabled() && XThread::GetCurrentFiberThread()) {
+  if (XThread::GetCurrentFiberThread()) {
     // NT reports whether anything else ran. Guests fall back to an alertable
     // sleep on no-yield, which is where their pending APCs get pumped.
     if (!kernel_state()->guest_scheduler()->YieldExecution(true)) {
@@ -922,7 +904,8 @@ dword_result_t NtReleaseMutant_entry(dword_t mutant_handle,
 
   return result;
 }
-DECLARE_XBOXKRNL_EXPORT1(NtReleaseMutant, kThreading, kImplemented);
+DECLARE_XBOXKRNL_EXPORT2(NtReleaseMutant, kThreading, kImplemented,
+                         kHighFrequency);
 
 dword_result_t NtCreateTimer_entry(
     lpdword_t handle_ptr, pointer_t<X_OBJECT_ATTRIBUTES> obj_attributes_ptr,
@@ -1146,6 +1129,17 @@ uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, xe::be<uint32_t>* handles,
     }
   }
 
+  // A wait for all can't name an object twice, by any handle.
+  if (wait_type == X_KWAIT_REASON::WaitAll) {
+    for (uint32_t i = 0; i < count; i++) {
+      for (uint32_t j = i + 1; j < count; j++) {
+        if (objects[i].get() == objects[j].get()) {
+          return X_STATUS_INVALID_PARAMETER_MIX;
+        }
+      }
+    }
+  }
+
   auto result =
       XObject::WaitMultiple(count, reinterpret_cast<XObject**>(&objects[0]),
                             wait_type, 6, wait_mode, alertable, timeout_ptr);
@@ -1231,11 +1225,10 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
 #endif  // XE_PLATFORM_APPLE
   while (
       !xe::atomic_cas(0, xe::byte_swap(our_pcr), &lock->prcb_of_owner.value)) {
-    // Under the cooperative scheduler the holder may be a fiber queued behind
-    // us on this dispatch thread, so it can only run if we yield the fiber. A
-    // holder on another dispatch thread runs there. Like the console at
-    // DISPATCH_LEVEL, this spins until it releases and yields only the host
-    // thread.
+    // The holder may be a fiber queued behind us on this dispatch thread, so
+    // it can only run if we yield the fiber. A holder on another dispatch
+    // thread runs there. Like the console at DISPATCH_LEVEL, this spins until
+    // it releases and yields only the host thread.
     if (XThread::GetCurrentFiberThread()) {
       uint32_t owner_pcr_be = lock->prcb_of_owner.value;
       if (!owner_pcr_be) {
@@ -1480,14 +1473,9 @@ uint32_t xeInsertQueueApcAndWake(XThread* thread, XAPC* apc, uint32_t arg1,
   if (!xeKeInsertQueueApc(apc, arg1, arg2, 0, context)) {
     return 0;
   }
-  // Awaken a sleeping alertable thread to process real apcs. A host thread gets
-  // a no-op user callback to break its wait, a fiber gets a scheduler poke so
-  // its alertable poll re-runs.
-  if (thread->thread()) {
-    thread->thread()->QueueUserCallback([]() {});
-  } else {
-    context->kernel_state->guest_scheduler()->WakeAll();
-  }
+  // Pokes the scheduler so an alertable fiber's poll re-runs. A host-routine
+  // thread takes the APC at its next wait.
+  context->kernel_state->guest_scheduler()->WakeAll();
   return 1;
 }
 dword_result_t NtQueueApcThread_entry(dword_t thread_handle,
@@ -1884,6 +1872,14 @@ void xeRunPendingDpcs(PPCContext* ctx) {
   kernel_state()->EndDPCImpersonation(ctx, dpc_scope);
 }
 
+void xeDiscardDeferredDpcs(uint32_t thread_id) {
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  deferred_dpc_count -= static_cast<uint32_t>(
+      std::erase_if(deferred_dpcs, [thread_id](const auto& deferred) {
+        return deferred.first == thread_id;
+      }));
+}
+
 dword_result_t KeInsertQueueDpc_entry(pointer_t<XDPC> dpc, dword_t arg1,
                                       dword_t arg2) {
   // Lock dispatcher.
@@ -1899,8 +1895,7 @@ dword_result_t KeInsertQueueDpc_entry(pointer_t<XDPC> dpc, dword_t arg1,
   // stand in for it.
   auto thread = XThread::GetCurrentThread();
   const uint8_t desired_cpu = dpc->desired_cpu_number;
-  if (dpc->routine && thread && desired_cpu && desired_cpu <= 6 &&
-      GuestScheduler::enabled()) {
+  if (dpc->routine && thread && desired_cpu && desired_cpu <= 6) {
     auto ppc_context = thread->thread_state()->context();
     auto kpcr = ppc_context->TranslateVirtualGPR<X_KPCR*>(ppc_context->r[13]);
     if (desired_cpu - 1 != kpcr->prcb_data.current_cpu ||

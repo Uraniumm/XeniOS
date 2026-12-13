@@ -16,7 +16,6 @@
 #include "xenia/apu/nop_audio_driver.h"
 #include "xenia/apu/xma_decoder.h"
 #include "xenia/base/assert.h"
-#include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -72,9 +71,6 @@ AudioSystem::AudioSystem(cpu::Processor* processor)
   assert_not_null(pending_work_event_);
 
   xma_decoder_ = std::make_unique<xe::apu::XmaDecoder>(processor_);
-
-  resume_event_ = xe::threading::Event::CreateAutoResetEvent(false);
-  assert_not_null(resume_event_);
 }
 
 AudioSystem::~AudioSystem() {
@@ -98,12 +94,10 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
             return 0;
           },
           kernel_state->GetSystemProcess()));
-  // As we run audio callbacks the debugger must be able to suspend us.
-  worker_thread_->set_can_debugger_suspend(true);
   worker_thread_->set_name("Audio Worker");
   worker_thread_->Create();
   // Set high priority for this thread for better pacing.
-  worker_thread_->SetPriority(24);
+  worker_thread_->thread()->set_priority(threading::ThreadPriority::kHighest);
   return X_STATUS_SUCCESS;
 }
 
@@ -167,8 +161,7 @@ void AudioSystem::WorkerThreadMain() {
                                         : 0;
     if (wake_target_us > now) {
       const std::chrono::milliseconds timeout((wake_target_us - now) / 1000);
-      auto result =
-          xe::threading::Wait(pending_work_event_.get(), true, timeout);
+      auto result = xe::threading::Wait(pending_work_event_.get(), timeout);
       if (result == xe::threading::WaitResult::kSuccess) {
         WaitWhilePaused();
         continue;
@@ -190,7 +183,7 @@ void AudioSystem::WorkerThreadMain() {
 
     // Submit only if the host has a free output slot; otherwise drop (the host
     // queue is full, so it is already well buffered).
-    if (xe::threading::Wait(client_semaphores_[client_index].get(), false,
+    if (xe::threading::Wait(client_semaphores_[client_index].get(),
                             std::chrono::milliseconds(0)) !=
         xe::threading::WaitResult::kSuccess) {
       continue;
@@ -252,8 +245,6 @@ void AudioSystem::WaitWhilePaused() {
 void AudioSystem::StopWorker() {
   worker_running_ = false;
   pending_work_event_->Set();
-  // A paused worker waits for the resume.
-  resume_event_->Set();
   if (worker_thread_) {
     worker_thread_->Wait(0, 0, 0, nullptr);
     worker_thread_.reset();
@@ -474,8 +465,8 @@ void AudioSystem::UnregisterClient(size_t index) {
   auto client_semaphore = client_semaphores_[index].get();
   xe::threading::WaitResult wait_result;
   do {
-    wait_result = xe::threading::Wait(client_semaphore, false,
-                                      std::chrono::milliseconds(0));
+    wait_result =
+        xe::threading::Wait(client_semaphore, std::chrono::milliseconds(0));
   } while (wait_result == xe::threading::WaitResult::kSuccess);
   assert_true(wait_result == xe::threading::WaitResult::kTimeout);
 }

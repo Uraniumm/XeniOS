@@ -15,6 +15,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "xenia/net/host_interfaces.h"
@@ -23,7 +24,25 @@
 
 namespace xe::net::secure {
 
-// Carries this console's Ethernet frames to and from the System Link LAN.
+struct SessionSlots {
+  uint32_t open_public = 0, open_private = 0;
+  uint32_t filled_public = 0, filled_private = 0;
+  bool operator==(const SessionSlots&) const = default;
+};
+
+// A session's settings as names and how their values read.
+using ListingAttributes = std::vector<std::pair<std::string, std::string>>;
+
+// A Live session as it's listed beyond the LAN. Anyone can read its slots and
+// attributes, only the title's copies its details.
+struct SessionListing {
+  SessionSlots slots;
+  std::vector<uint8_t> details;
+  ListingAttributes attributes;
+  bool operator==(const SessionListing&) const = default;
+};
+
+// Carries this console's Ethernet frames to and from the LAN.
 class PacketTransport {
  public:
   virtual ~PacketTransport() = default;

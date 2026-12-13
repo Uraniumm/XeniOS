@@ -12,11 +12,7 @@
 #if XE_PLATFORM_LINUX || XE_PLATFORM_ANDROID || XE_PLATFORM_APPLE
 #include <pthread.h>
 #endif
-#if !XE_PLATFORM_WIN32
-#include <signal.h>
-#endif
 
-#include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
@@ -29,12 +25,6 @@
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
-
-DEFINE_bool(ignore_thread_priorities, false,
-            "Ignores game-specified thread priorities.", "Kernel");
-UPDATE_from_bool(ignore_thread_priorities, 2026, 4, 9, 12, true);
-DEFINE_bool(ignore_thread_affinities, true,
-            "Ignores game-specified thread affinities.", "Kernel");
 
 #if 0
 DEFINE_int64(stack_size_multiplier_hack, 1,
@@ -53,11 +43,6 @@ const uint32_t XAPC::kOwnedKernelRoutine;
 
 using namespace xe::literals;
 
-uint32_t next_xthread_id_ = 0;
-
-XThread::XThread(KernelState* kernel_state)
-    : XObject(kernel_state, kObjectType), guest_thread_(true) {}
-
 XThread::XThread(KernelState* kernel_state, uint32_t stack_size,
                  uint32_t xapi_thread_startup, uint32_t start_address,
                  uint32_t start_context, uint32_t creation_flags,
@@ -67,7 +52,6 @@ XThread::XThread(KernelState* kernel_state, uint32_t stack_size,
     : XObject(kernel_state, kObjectType,
               !guest_thread || main_thread ||
                   (creation_flags & xboxkrnl::ReturnKThreadPtr)),
-      thread_id_(++next_xthread_id_),
       guest_thread_(guest_thread),
       main_thread_(main_thread) {
   creation_params_.stack_size = stack_size;
@@ -84,16 +68,13 @@ XThread::XThread(KernelState* kernel_state, uint32_t stack_size,
     creation_params_.stack_size = 16 * 1024;
   }
   creation_params_.guest_process = guest_process;
-  // The kernel does not take a reference. We must unregister in the dtor.
-  kernel_state_->RegisterThread(this);
+  // The kernel takes no reference. ReleaseThreadId unregisters.
+  thread_id_ = kernel_state_->RegisterThread(this, process_address());
 }
 
 XThread::~XThread() {
   // Unregister first to prevent lookups while deleting.
-  kernel_state_->UnregisterThread(this);
-
-  // Notify processor of our impending destruction.
-  emulator()->processor()->OnThreadDestroyed(thread_id_);
+  ReleaseThreadId();
 
   thread_.reset();
 
@@ -251,9 +232,7 @@ void XThread::InitializeGuestObject() {
   // The TLS pointer, with the slots below it.
   guest_thread->tls_address = (this->tls_static_address_);
   guest_thread->thread_state = KTHREAD_STATE_READY;
-  uint32_t process_info_block_address =
-      creation_params_.guest_process ? creation_params_.guest_process
-                                     : this->kernel_state_->GetTitleProcess();
+  uint32_t process_info_block_address = process_address();
 
   X_KPROCESS* process =
       memory()->TranslateVirtual<X_KPROCESS*>(process_info_block_address);
@@ -317,10 +296,13 @@ void XThread::InitializeGuestObject() {
                                   old_irql);
 }
 
+uint32_t XThread::process_address() const {
+  return creation_params_.guest_process ? creation_params_.guest_process
+                                        : kernel_state_->GetTitleProcess();
+}
+
 bool XThread::AllocateStack(uint32_t size) {
-  const uint32_t process = creation_params_.guest_process
-                               ? creation_params_.guest_process
-                               : kernel_state()->GetTitleProcess();
+  const uint32_t process = process_address();
   const uint32_t type =
       memory()->TranslateVirtual<X_KPROCESS*>(process)->process_type ==
               X_PROCTYPE_TITLE
@@ -375,7 +357,9 @@ X_STATUS XThread::Create() {
   uint32_t tls_slots = kDefaultTlsSlotCount;
   uint32_t tls_extended_size = 0;
   if (tls_header && tls_header->slot_count) {
-    tls_slots = tls_header->slot_count;
+    // Padded like the process's slot bitmap, so every slot KeTlsAlloc hands
+    // out has storage.
+    tls_slots = (tls_header->slot_count + 3) & ~3u;
     tls_extended_size = tls_header->data_size;
   }
 
@@ -453,14 +437,10 @@ X_STATUS XThread::Create() {
   // Always retain when starting - the thread owns itself until exited.
   RetainHandle();
 
-  if (GuestScheduler::enabled() && !is_host_thread()) {
-    // Cooperative fiber path: the guest thread runs on a fiber the scheduler
-    // multiplexes onto its dispatch host thread instead of its own host OS
-    // thread. The scheduler binds our TLS (SetCurrentThread) before switching
-    // to this fiber, so the entry doesn't repeat it. Host-routine threads
-    // (XHostThread) stay real host threads unless created on a fiber, since
-    // they run host loops and blocking calls and their thread() is used
-    // elsewhere.
+  if (!is_host_thread()) {
+    // The thread runs on a fiber the scheduler multiplexes onto its dispatch
+    // host thread. The scheduler binds our TLS (SetCurrentThread) before
+    // switching to this fiber, so the entry doesn't repeat it.
     fiber_exit_event_ = xe::threading::Event::CreateManualResetEvent(false);
     xe::threading::Fiber::CreationParameters fiber_params;
     fiber_params.stack_size = 16_MiB;
@@ -486,6 +466,8 @@ X_STATUS XThread::Create() {
         xe::Profiler::CreateThreadLog(thread_name_.c_str());
     kernel_state()->guest_scheduler()->EnsureStarted();
   } else {
+    // Host-routine threads (XHostThread) not created on a fiber run host loops
+    // and blocking calls on their own host thread.
     xe::threading::Thread::CreationParameters params;
 
     params.create_suspended = true;
@@ -527,18 +509,11 @@ X_STATUS XThread::Create() {
     if (thread_name_.empty()) {
       set_name(fmt::format("XThread{:04X}", thread_->system_id()));
     }
-
-    if (creation_params_.creation_flags & 0x60) {
-      thread_->set_priority(creation_params_.creation_flags & 0x20 ? 1 : 0);
-    }
   }
 
   // Assign the newly created thread to the logical processor, and also set up
   // the current CPU in KPCR and KTHREAD.
   SetActiveCpu(cpu_index);
-
-  // Notify processor of our creation.
-  emulator()->processor()->OnThreadCreated(handle(), thread_state_, this);
 
   if ((creation_params_.creation_flags & X_CREATE_SUSPENDED) == 0) {
     // Start the thread now that we're all setup.
@@ -596,9 +571,10 @@ X_STATUS XThread::Exit(int exit_code) {
   RundownAPCs();
   XMutant::AbandonAllOwnedByThread(kernel_state(), this);
 
-  // Set exit code.
-  kthread->header.signal_state = 1;
-  kthread->exit_status = exit_code;
+  // DLL_THREAD_DETACH runs before waiters see the thread end.
+  kernel_state()->OnThreadExit(this);
+  // A wait for the loader lock or in DllMain marked us running again.
+  kthread->thread_state = KTHREAD_STATE_TERMINATED;
 
   auto kprocess = cpu_context->TranslateVirtual(kthread->process);
 
@@ -612,10 +588,13 @@ X_STATUS XThread::Exit(int exit_code) {
   xboxkrnl::xeKeKfReleaseSpinLock(cpu_context, &kprocess->thread_list_spinlock,
                                   old_irql);
 
-  kernel_state()->OnThreadExit(this);
+  // No guest code runs on this thread after here, so its ID is free before any
+  // waiter sees the thread end.
+  ReleaseThreadId();
 
-  // Notify processor of our exit.
-  emulator()->processor()->OnThreadExit(thread_id_);
+  // Set exit code.
+  kthread->header.signal_state = 1;
+  kthread->exit_status = exit_code;
 
   if (fiber_) {
     // On a fiber, Thread::Exit() would kill the shared dispatch thread. Wake
@@ -686,9 +665,6 @@ X_STATUS XThread::Terminate(int exit_code) {
   thread->may_queue_apcs = 0;
   XMutant::AbandonAllOwnedByThread(kernel_state(), this);
 
-  // Notify processor of our exit.
-  emulator()->processor()->OnThreadExit(thread_id_);
-
   running_ = false;
   if (XThread::IsInThread(this)) {
     if (fiber_) {
@@ -709,8 +685,8 @@ X_STATUS XThread::Terminate(int exit_code) {
     ReleaseHandle();
 #endif
   } else {
-    // Fiber-backed guest thread terminated from another host thread. Signal
-    // the exit event first so waits on the thread object resolve.
+    // Terminated from another host thread. Signal the exit event first so
+    // waits on the thread object resolve.
     fiber_exit_event_->Set();
     // It may be parked mid-wait, where nothing else will unwind its
     // registration and a dead entry gates every other waiter on that object.
@@ -731,6 +707,7 @@ void XThread::ReclaimExited() {
   if (self_reference_dropped_.exchange(true, std::memory_order_acq_rel)) {
     return;
   }
+  ReleaseThreadId();
   // Nothing runs on the fiber again, so no dispatch thread can have its log
   // installed. Retiring here rather than at the exit yield also covers a
   // thread terminated before it ever ran.
@@ -742,6 +719,14 @@ void XThread::ReclaimExited() {
   }
   // Balances the self Retain in Create, so this is the delete point.
   Release();
+}
+
+void XThread::ReleaseThreadId() {
+  if (thread_id_released_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  xboxkrnl::xeDiscardDeferredDpcs(thread_id_);
+  kernel_state_->UnregisterThread(this);
 }
 
 void XThread::Execute() {
@@ -791,13 +776,6 @@ void XThread::Execute() {
         thread_state_, address, args.data(), args.size()));
     next_address = 0;
   } catch (const FiberReentryException& e) {
-#if XE_PLATFORM_LINUX
-    // Ensure SIGRTMIN (used for thread suspend) is not left blocked.
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, SIGRTMIN);
-    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
-#endif
     next_address = e.address;
   }
 
@@ -809,12 +787,6 @@ void XThread::Execute() {
         exit_code = static_cast<int>(thread_state_->context()->r[3]);
       }
     } catch (const FiberReentryException& e) {
-#if XE_PLATFORM_LINUX
-      sigset_t set;
-      sigemptyset(&set);
-      sigaddset(&set, SIGRTMIN);
-      pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
-#endif
       next_address = e.address;
     }
   }
@@ -977,11 +949,7 @@ void XThread::RundownAPCs() {
   xboxkrnl::xeRundownApcs(thread_state_->context());
 }
 
-int32_t XThread::QueryPriority() {
-  // Fiber-backed guest threads have no host thread, so report the guest
-  // priority.
-  return thread_ ? thread_->priority() : priority_;
-}
+int32_t XThread::QueryPriority() { return priority_; }
 
 int32_t XThread::QueryBasePriority() {
   // KiQueryBasePriorityThread, the increment being base minus class base, or
@@ -994,36 +962,13 @@ int32_t XThread::QueryBasePriority() {
   return int32_t(kt->base_priority) - int32_t(kt->base_priority_copy);
 }
 
-// Map Xenon's 0-31 priority range across the available host priority levels.
-// Priority 18 (0x12) is the Xenon real-time threshold — threads at or above
-// it don't get quantum decay on real hardware.
-static int32_t GuestPriorityToHost(int32_t guest_priority) {
-  if (guest_priority >= 24) {
-    return xe::threading::ThreadPriority::kHighest;
-  } else if (guest_priority >= 17) {
-    return xe::threading::ThreadPriority::kAboveNormal;
-  } else if (guest_priority >= 10) {
-    return xe::threading::ThreadPriority::kNormal;
-  } else if (guest_priority >= 5) {
-    return xe::threading::ThreadPriority::kBelowNormal;
-  } else {
-    return xe::threading::ThreadPriority::kLowest;
-  }
-}
-
 void XThread::PublishPriority(int32_t priority) {
   priority_ = priority;
-  if (is_guest_thread()) {
+  if (guest_object()) {
     guest_object<X_KTHREAD>()->priority = static_cast<uint8_t>(priority);
   }
-  // No host thread under the cooperative scheduler, which orders by priority_.
-  if (!cvars::ignore_thread_priorities && thread_) {
-    thread_->set_priority(GuestPriorityToHost(priority));
-  }
   // The ready queue is indexed by priority, so a queued thread has to move.
-  if (GuestScheduler::enabled()) {
-    kernel_state()->guest_scheduler()->RequeueForPriority(this);
-  }
+  kernel_state()->guest_scheduler()->RequeueForPriority(this);
 }
 
 void XThread::SetPriority(int32_t increment) {
@@ -1171,20 +1116,8 @@ void XThread::SetActiveCpu(uint8_t cpu_index) {
     thread_object.current_cpu = cpu_index;
   }
 
-  if (xe::threading::logical_processor_count() >= 6) {
-    // Pin only guest threads; host service threads (XHostThread) keep a
-    // thread_ under the cooperative scheduler and must not be pinned.
-    if (!cvars::ignore_thread_affinities && thread_ && is_guest_thread()) {
-      thread_->set_affinity_mask(uint64_t(1) << cpu_index);
-    }
-  } else {
-    // there no good reason why we need to log this... we don't perfectly
-    // emulate the 360's scheduler in any way
-    // XELOGW("Too few processor cores - scheduling will be wonky");
-  }
-
   // The ready queues are per CPU, so a queued thread has to move.
-  if (cpu_index != previous_cpu && GuestScheduler::enabled()) {
+  if (cpu_index != previous_cpu) {
     kernel_state()->guest_scheduler()->MigrateForAffinity(this);
   }
 }
@@ -1229,133 +1162,59 @@ uint32_t XThread::start_address() {
 }
 
 X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
-  auto guest_thread = guest_object<X_KTHREAD>();
-  uint32_t unused_host_suspend_count = 0;
-
-  if (fiber_) {
-    // No host thread to resume, so drop the guest suspend count and unpark on a
-    // real suspended to runnable transition.
-    auto* count =
-        reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count);
-    uint8_t previous = count->load();
-    while (previous > 0 && !count->compare_exchange_weak(
-                               previous, static_cast<uint8_t>(previous - 1))) {
-    }
-    if (out_suspend_count) {
-      *out_suspend_count = previous;
-    }
-    if (previous == 1) {
-      kernel_state()->guest_scheduler()->ResumeThread(this);
-    }
-    return X_STATUS_SUCCESS;
-  }
-
-#if XE_PLATFORM_WIN32
-  uint8_t previous_suspend_count =
-      reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count)
-          ->fetch_sub(1);
-  if (out_suspend_count) {
-    *out_suspend_count = previous_suspend_count;
-  }
-
-  if (thread_->Resume(&unused_host_suspend_count)) {
-    return X_STATUS_SUCCESS;
-  } else {
+  if (!fiber_) {
+    // A host-routine thread only ever stops itself, for good.
     return X_STATUS_UNSUCCESSFUL;
   }
-#else
-  // Use mutex to protect suspend_count access and coordinate with SelfSuspend.
-  bool should_resume_host = false;
-  {
-    std::lock_guard<std::mutex> lock(suspend_mutex_);
-    uint8_t previous = guest_thread->suspend_count;
-    if (previous > 0) {
-      guest_thread->suspend_count--;
-    }
-    if (out_suspend_count) {
-      *out_suspend_count = previous;
-    }
-    should_resume_host = (guest_thread->suspend_count == 0);
-    suspend_cv_.notify_all();
+  // Drop the guest suspend count and unpark on a real suspended to runnable
+  // transition.
+  auto* count = reinterpret_cast<std::atomic_uint8_t*>(
+      &guest_object<X_KTHREAD>()->suspend_count);
+  uint8_t previous = count->load();
+  while (previous > 0 && !count->compare_exchange_weak(
+                             previous, static_cast<uint8_t>(previous - 1))) {
   }
-
-  // Try to resume host thread if fully resumed (for non-self-suspended case).
-  if (should_resume_host) {
-    thread_->Resume(&unused_host_suspend_count);
-  }
-  return X_STATUS_SUCCESS;
-#endif
-}
-
-X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
-  // this normally holds the apc lock for the thread, because it queues a kernel
-  // mode apc that does the actual suspension
-
-  X_KTHREAD* guest_thread = guest_object<X_KTHREAD>();
-
-  if (fiber_) {
-    // Bumps the guest suspend count and delivers the first one like a kernel
-    // APC. A count at the limit is left as it is.
-    auto* count =
-        reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count);
-    uint8_t previous = count->load();
-    do {
-      if (previous >= kMaxSuspendCount) {
-        return X_STATUS_SUSPEND_COUNT_EXCEEDED;
-      }
-    } while (!count->compare_exchange_weak(previous,
-                                           static_cast<uint8_t>(previous + 1)));
-    if (out_suspend_count) {
-      *out_suspend_count = previous;
-    }
-    if (this == XThread::GetCurrentFiberThread()) {
-      DeliverPendingSuspend();
-    } else if (previous == 0) {
-      kernel_state()->guest_scheduler()->SuspendThread(this);
-    }
-    return X_STATUS_SUCCESS;
-  }
-
-  uint8_t previous_suspend_count =
-      reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count)
-          ->fetch_add(1);
-  if (out_suspend_count) {
-    *out_suspend_count = previous_suspend_count;
-  }
-  // If we are suspending ourselves, we can't hold the lock.
-  uint32_t unused_host_suspend_count = 0;
-
-  // If we had suspend count wrap around and go back to 0 then thread is not
-  // suspended.
-  if (guest_thread->suspend_count == 0) {
-    return X_STATUS_SUCCESS;
-  }
-
-  if (thread_->Suspend(&unused_host_suspend_count)) {
-    return X_STATUS_SUCCESS;
-  } else {
-    return X_STATUS_UNSUCCESSFUL;
-  }
-}
-
-#if !XE_PLATFORM_WIN32
-X_STATUS XThread::SelfSuspend(uint32_t* out_suspend_count) {
-  auto guest_thread = guest_object<X_KTHREAD>();
-  if (fiber_) {
-    // Waiting on the condition variable would block the whole dispatch thread.
-    return Suspend(out_suspend_count);
-  }
-  std::unique_lock<std::mutex> lock(suspend_mutex_);
-  uint32_t previous = guest_thread->suspend_count;
-  guest_thread->suspend_count++;
   if (out_suspend_count) {
     *out_suspend_count = previous;
   }
-  suspend_cv_.wait(
-      lock, [guest_thread]() { return guest_thread->suspend_count == 0; });
+  if (previous == 1) {
+    kernel_state()->guest_scheduler()->ResumeThread(this);
+  }
   return X_STATUS_SUCCESS;
 }
-#endif  // !XE_PLATFORM_WIN32
+
+X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
+  if (!fiber_) {
+    // A host-routine thread only stops itself, such as on a crash, and nothing
+    // resumes it.
+    if (XThread::IsInThread(this)) {
+      while (true) {
+        xe::threading::Sleep(std::chrono::seconds(1));
+      }
+    }
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  // Bumps the guest suspend count and delivers the first one like a kernel
+  // APC. A count at the limit is left as it is.
+  auto* count = reinterpret_cast<std::atomic_uint8_t*>(
+      &guest_object<X_KTHREAD>()->suspend_count);
+  uint8_t previous = count->load();
+  do {
+    if (previous >= kMaxSuspendCount) {
+      return X_STATUS_SUSPEND_COUNT_EXCEEDED;
+    }
+  } while (!count->compare_exchange_weak(previous,
+                                         static_cast<uint8_t>(previous + 1)));
+  if (out_suspend_count) {
+    *out_suspend_count = previous;
+  }
+  if (this == XThread::GetCurrentFiberThread()) {
+    DeliverPendingSuspend();
+  } else if (previous == 0) {
+    kernel_state()->guest_scheduler()->SuspendThread(this);
+  }
+  return X_STATUS_SUCCESS;
+}
 
 X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
                         uint64_t interval) {
@@ -1408,36 +1267,12 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
     return X_STATUS_SUCCESS;
   }
 
-  if (alertable) {
-    const uint64_t deadline = Clock::QueryHostUptimeMillis() + timeout_ms;
-    while (true) {
-      const uint64_t now = Clock::QueryHostUptimeMillis();
-      auto result = xe::threading::AlertableSleep(
-          std::chrono::milliseconds(deadline > now ? deadline - now : 0));
-      if (result != xe::threading::SleepResult::kAlerted) {
-        return X_STATUS_SUCCESS;
-      }
-      // Woken for a kernel APC, which runs before the delay goes on. Only a
-      // user APC ends it.
-      if (HasDeliverableKernelApc()) {
-        xboxkrnl::xeProcessKernelApcs(thread_state_->context());
-      }
-      if (HasPendingUserApc()) {
-        return X_STATUS_USER_APC;
-      }
-    }
+  // A host-routine thread sleeps its own host thread.
+  if (timeout_ms == 0) {
+    xe::threading::MaybeYield();
   } else {
-    if (timeout_ms == 0) {
-      if (priority_ <= xe::threading::ThreadPriority::kBelowNormal) {
-        xe::threading::NanoSleep(100);
-      } else {
-        xe::threading::MaybeYield();
-      }
-    } else {
-      xe::threading::Sleep(std::chrono::milliseconds(timeout_ms));
-    }
+    xe::threading::Sleep(std::chrono::milliseconds(timeout_ms));
   }
-
   return X_STATUS_SUCCESS;
 }
 
@@ -1660,11 +1495,7 @@ XHostThread::XHostThread(KernelState* kernel_state, uint32_t stack_size,
     : XThread(kernel_state, stack_size, 0, 0, 0, creation_flags, false, false,
               guest_process),
       host_fn_(host_fn),
-      on_fiber_(on_fiber) {
-  // By default host threads are not debugger suspendable. If the thread runs
-  // any guest code this must be overridden.
-  can_debugger_suspend_ = false;
-}
+      on_fiber_(on_fiber) {}
 
 void XHostThread::Execute() {
   XELOGD(

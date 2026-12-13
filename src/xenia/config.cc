@@ -279,15 +279,16 @@ void MigrateLegacyCvars(const toml::table& config) {
           auto new_cvar = (*cvar::ConfigVars).find(alias.new_name);
           if (new_cvar != (*cvar::ConfigVars).end()) {
             auto config_var = static_cast<cvar::IConfigVar*>(new_cvar->second);
-            // If new_value is "*", copy the original value as-is
-            std::string final_value =
-                (alias.new_value == "*") ? var_value : alias.new_value;
-            // A bool doesn't load from a string node.
-            if (dynamic_cast<cvar::ConfigVar<bool>*>(config_var)) {
-              toml::value new_value(final_value == "true");
+            // A new value of "*" copies the old one as it is, whatever its
+            // type.
+            if (alias.new_value == "*") {
+              config_var->LoadConfigValue(&value);
+            } else if (dynamic_cast<cvar::ConfigVar<bool>*>(config_var)) {
+              // A bool doesn't load from a string node.
+              toml::value new_value(alias.new_value == "true");
               config_var->LoadConfigValue(&new_value);
             } else {
-              toml::value new_value(final_value);
+              toml::value new_value(alias.new_value);
               config_var->LoadConfigValue(&new_value);
             }
             // Loading the old value under the same name, now of another type,

@@ -336,7 +336,7 @@ class PipelineCreationQueue {
     }
     if (await) {
       cond_.notify_one();
-      xe::threading::Wait(completion_event_.get(), false);
+      xe::threading::Wait(completion_event_.get());
     }
   }
 
@@ -387,6 +387,7 @@ class PipelineCreationQueue {
       ReportBusyLocked();
     }
     cond_.notify_one();
+    return sequence;
   }
 
   bool PopFrontLocked(typename TakenList::iterator& taken_out) {

@@ -184,6 +184,14 @@ DEFINE_uint32(
     "Host render targets only.",
     "GPU");
 DEFINE_bool(
+    draw_resolution_scale_learn_downsamples, true,
+    "When a draw downsamples an upscaled image, render surfaces with its pitch "
+    "at native resolution from then on. Blur and luminance chains place their "
+    "taps for native texels, which alias over upscaled ones into striped or "
+    "blocky glows. Disable for games whose chains look better upscaled.\n"
+    "Host render targets only.",
+    "GPU");
+DEFINE_bool(
     gamma_render_target_as_unorm16, true,
     "When the host can't write 8 bits per component pixels with piecewise "
     "linear gamma encoding directly with correct blending, use the 16-bit "
@@ -694,9 +702,25 @@ int32_t RenderTargetCache::GetWindowOffsetTiles(
 
 bool RenderTargetCache::IsScaleNativeForPitch(
     uint32_t pitch_tiles_at_32bpp, xenos::MsaaSamples msaa_samples) const {
+  if (!IsDrawResolutionScaled() || GetPath() != Path::kHostRenderTargets) {
+    return false;
+  }
+  if (pitch_tiles_at_32bpp < 256 && msaa_samples <= xenos::MsaaSamples::k4X) {
+    uint32_t learned_index = pitch_tiles_at_32bpp * 3 + uint32_t(msaa_samples);
+    auto is_learned = [&](NativePitchClassReason reason) {
+      return (native_pitch_classes_learned_[size_t(reason)]
+                                           [learned_index >> 6] >>
+              (learned_index & 63)) &
+             1;
+    };
+    if (is_learned(NativePitchClassReason::kResolveTexture) ||
+        (learn_downsamples_ &&
+         is_learned(NativePitchClassReason::kDownsample))) {
+      return true;
+    }
+  }
   uint32_t threshold = cvars::draw_resolution_scale_threshold;
-  if (!threshold || !IsDrawResolutionScaled() ||
-      GetPath() != Path::kHostRenderTargets) {
+  if (!threshold) {
     return false;
   }
   // Pitch is the only guest surface dimension that's reliably known since host
@@ -708,6 +732,67 @@ bool RenderTargetCache::IsScaleNativeForPitch(
       RenderTargetKey::GetWidth(pitch_tiles_at_32bpp, msaa_samples);
   return pitch_pixels_tile_aligned != 0 &&
          pitch_pixels_tile_aligned <= threshold;
+}
+
+void RenderTargetCache::LearnNativePitchClass(uint32_t pitch_tiles_at_32bpp,
+                                              xenos::MsaaSamples msaa_samples,
+                                              NativePitchClassReason reason) {
+  if (!IsDrawResolutionScaled() || GetPath() != Path::kHostRenderTargets ||
+      !pitch_tiles_at_32bpp || pitch_tiles_at_32bpp >= 256 ||
+      msaa_samples > xenos::MsaaSamples::k4X) {
+    return;
+  }
+  uint32_t learned_index = pitch_tiles_at_32bpp * 3 + uint32_t(msaa_samples);
+  uint64_t& learned_bits =
+      native_pitch_classes_learned_[size_t(reason)][learned_index >> 6];
+  uint64_t learned_bit = UINT64_C(1) << (learned_index & 63);
+  if (learned_bits & learned_bit) {
+    return;
+  }
+  bool was_native = IsScaleNativeForPitch(pitch_tiles_at_32bpp, msaa_samples);
+  // Recorded even if already native for another reason, which may stop
+  // applying.
+  learned_bits |= learned_bit;
+  if (was_native) {
+    return;
+  }
+  // Render targets accumulated from earlier draws may be of the old class.
+  ResetAccumulatedRenderTargets();
+  XELOGI(
+      "Rendering surfaces {} pixels wide at {}x MSAA at native resolution from "
+      "now on, {}",
+      RenderTargetKey::GetWidth(pitch_tiles_at_32bpp, msaa_samples),
+      uint32_t(1) << uint32_t(msaa_samples),
+      reason == NativePitchClassReason::kDownsample
+          ? "they downsample an upscaled image, which aliases when upscaled"
+          : "upscaling them breaks a texture made from their resolve");
+}
+
+void RenderTargetCache::LearnDrawPitchClassAtNextUpdate() {
+  if (!learn_downsamples_) {
+    return;
+  }
+  auto rb_surface_info = register_file().Get<reg::RB_SURFACE_INFO>();
+  // Half-resolution and wider surfaces also hold effects that gain from
+  // upscaling, like ambient occlusion and shadows. Narrower ones are blur and
+  // luminance chains.
+  if (uint32_t(rb_surface_info.surface_pitch) * 2 >=
+      widest_color_surface_pitch_) {
+    return;
+  }
+  // Same pitch normalization as in Update.
+  uint32_t msaa_samples_x_log2 =
+      uint32_t(rb_surface_info.msaa_samples >= xenos::MsaaSamples::k4X);
+  uint32_t pitch_tiles_at_32bpp =
+      ((rb_surface_info.surface_pitch << msaa_samples_x_log2) +
+       (xenos::kEdramTileWidthSamples - 1)) /
+      xenos::kEdramTileWidthSamples;
+  if (pitch_tiles_at_32bpp >= 256 ||
+      rb_surface_info.msaa_samples > xenos::MsaaSamples::k4X) {
+    return;
+  }
+  pitch_class_to_learn_ =
+      pitch_tiles_at_32bpp * 3 + uint32_t(rb_surface_info.msaa_samples);
 }
 
 bool RenderTargetCache::IsDrawScaleNative() const {
@@ -741,6 +826,22 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                                const Shader& vertex_shader,
                                int32_t window_offset_tiles) {
   const RegisterFile& regs = register_file();
+  // Classes learned from downsampling are native only while the cvar is
+  // enabled. Taken here only, so the whole draw sees one class for each pitch.
+  // Render targets accumulated from earlier draws may be of the old class.
+  bool learn_downsamples = cvars::draw_resolution_scale_learn_downsamples;
+  if (learn_downsamples_ != learn_downsamples) {
+    learn_downsamples_ = learn_downsamples;
+    ResetAccumulatedRenderTargets();
+  }
+  if (pitch_class_to_learn_ != UINT32_MAX) {
+    if (learn_downsamples_) {
+      LearnNativePitchClass(pitch_class_to_learn_ / 3,
+                            xenos::MsaaSamples(pitch_class_to_learn_ % 3),
+                            NativePitchClassReason::kDownsample);
+    }
+    pitch_class_to_learn_ = UINT32_MAX;
+  }
   bool interlock_barrier_only = GetPath() == Path::kPixelShaderInterlock;
   const bool depth_clear_retarget_candidate = depth_clear_retarget_candidate_;
   depth_clear_retarget_candidate_ = false;
@@ -748,6 +849,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   const RenderTargetKey depth_clear_retarget_draw_target_before =
       last_update_draw_target_;
   last_update_draw_target_ = RenderTargetKey();
+  last_update_depth_float24_converted_ = false;
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
   xenos::MsaaSamples msaa_samples = rb_surface_info.msaa_samples;
@@ -762,6 +864,10 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   uint32_t msaa_samples_x_log2 =
       uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
   uint32_t pitch_pixels = rb_surface_info.surface_pitch;
+  if (normalized_color_mask) {
+    widest_color_surface_pitch_ =
+        std::max(widest_color_surface_pitch_, pitch_pixels);
+  }
   // surface_pitch 0 should be handled in disabling rasterization (hopefully
   // it's safe to assume that).
   assert_true(pitch_pixels || !is_rasterization_done);
@@ -1133,16 +1239,18 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       ((height_used << uint32_t(msaa_samples >= xenos::MsaaSamples::k2X)) +
        (xenos::kEdramTileHeightSamples - 1)) /
       xenos::kEdramTileHeightSamples * pitch_tiles_at_32bpp;
-  // Start the ranges at the scissor with the window offset in the bases,
-  // without clamping between the bases. The draw touches nothing between a
-  // base and the scissor top, and a range starting past the base distance
-  // would be cut to nothing. An x offset shifts the whole range by its tiles,
-  // the scissor's left tile is past the pitch in the next row and the last
-  // row runs that far past it.
+  // Start the ranges at the scissor without clamping between the bases when
+  // the window offset is in the bases or the scissor starts below the top, as
+  // with surfaces placed so that only the rows past their scissor top are in
+  // the EDRAM. The draw touches nothing between a base and the scissor top,
+  // and a range starting past the base distance would be cut to nothing. An x
+  // offset shifts the whole range by its tiles, the scissor's left tile is
+  // past the pitch in the next row and the last row runs that far past it.
   uint32_t start_used_tiles_at_32bpp = 0;
-  if (window_offset_tiles) {
-    draw_util::Scissor scissor;
-    draw_util::GetScissor(regs, scissor, true, true);
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor, true, window_offset_tiles != 0);
+  bool ranges_from_scissor = window_offset_tiles || scissor.offset[1];
+  if (ranges_from_scissor) {
     uint32_t msaa_samples_x_log2 =
         uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
     start_used_tiles_at_32bpp =
@@ -1229,10 +1337,10 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     uint32_t rt_is_64bpp = (rts_are_64bpp >> rt_bit_index) & 1;
     uint32_t range_start_tiles = 0;
     uint32_t range_end_tiles = 0;
-    if (window_offset_tiles) {
+    if (ranges_from_scissor) {
       range_start_tiles = start_used_tiles_at_32bpp << rt_is_64bpp;
       range_end_tiles = length_used_tiles_at_32bpp << rt_is_64bpp;
-      if (!interlock_barrier_only) {
+      if (window_offset_tiles && !interlock_barrier_only) {
         // Take the render target of the period the scissor top is in and end
         // the range with it, 64bpp color rows span two.
         rt_key.next_period = std::min(
@@ -1249,7 +1357,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       }
       rts[rt_bit_index] = render_target;
     }
-    if (window_offset_tiles) {
+    if (ranges_from_scissor) {
       // Wrap the start into the period and take at most one period from it.
       // ChangeOwnership wraps a range crossing the end of EDRAM, like the last
       // render target wrapping to the first base below.
@@ -1366,6 +1474,52 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   if (interlock_barrier_only) {
     // No copying transfers or render target bindings - only needed the barrier.
     return true;
+  }
+
+  // Float24 depth of only the guest's precision, such as loaded from color,
+  // compares equal only to depth converted to float24 too. A draw overwriting
+  // the depth without comparing leaves the host precision instead.
+  for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
+    if (edram_bases_sorted[i].second) {
+      continue;
+    }
+    const RenderTargetKey& depth_key = rt_keys[0];
+    if (depth_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24FS8 &&
+        !depth_key.scale_native && IsDepthFloat24ConversionSupported() &&
+        IsHostDepthEncodingDifferent(xenos::DepthRenderTargetFormat::kD24FS8)) {
+      bool depth_overwritten =
+          normalized_depth_control.z_enable &&
+          normalized_depth_control.z_write_enable &&
+          normalized_depth_control.zfunc == xenos::CompareFunction::kAlways;
+      bool depth_float24_guest_precision =
+          !depth_overwritten &&
+          IsFloat24GuestPrecision(depth_key, rt_starts_tiles[i],
+                                  rt_lengths_tiles[i]);
+      // Truncation gives the float24 value at or below the depth so
+      // kGreaterEqual and kLess against float24 depth pass for the same
+      // samples without the conversion. The draw keeps the early depth test.
+      // Depth written by such a draw has the host precision, which kEqual and
+      // kNotEqual tests of converted depth don't match.
+      bool depth_test_precision_independent =
+          !cvars::depth_float24_round &&
+          (normalized_depth_control.zfunc ==
+               xenos::CompareFunction::kGreaterEqual ||
+           normalized_depth_control.zfunc == xenos::CompareFunction::kLess);
+      last_update_depth_float24_converted_ =
+          depth_float24_guest_precision && !depth_test_precision_independent;
+      if (depth_float24_guest_precision) {
+        // Load the guest's depth everywhere, not the host depth where it
+        // still matches, so all of it is float24.
+        for (Transfer& transfer : last_update_transfers_[0]) {
+          transfer.host_depth_source = nullptr;
+        }
+      } else {
+        // The transfers restore the host depth where it matches.
+        SetFloat24GuestPrecision(depth_key, rt_starts_tiles[i],
+                                 rt_lengths_tiles[i], false);
+      }
+    }
+    break;
   }
 
   // If everything succeeded, update the used render targets.
@@ -1757,12 +1911,10 @@ static bool IsAsyncShaderInlineHash(uint64_t hash) {
 }
 
 const char* RenderTargetCache::GetPipelineStandInWaitReason(
-    uint64_t frame, Shader& vertex_shader, const Shader* pixel_shader,
+    uint64_t frame, const Shader& vertex_shader, const Shader* pixel_shader,
     bool vertex_memexport_used, bool pixel_memexport_used,
     bool storage_warm_up_running) {
   bool draw_target_recurring = TrackLastUpdateDrawTarget(frame);
-  bool vertex_shader_drawn = vertex_shader.is_drawn();
-  vertex_shader.set_drawn();
   if (IsAsyncShaderInlineHash(vertex_shader.ucode_data_hash()) ||
       (pixel_shader &&
        IsAsyncShaderInlineHash(pixel_shader->ucode_data_hash()))) {
@@ -1778,11 +1930,11 @@ const char* RenderTargetCache::GetPipelineStandInWaitReason(
     return "pixel memexport";
   }
   // A recurring render target says nothing about memexport output.
-  if (vertex_memexport_used && !vertex_shader_drawn) {
-    return "new memexport VS";
+  if (vertex_memexport_used) {
+    return "vertex memexport";
   }
-  if (!draw_target_recurring && !vertex_shader_drawn) {
-    return "new VS, not drawn recently";
+  if (!draw_target_recurring) {
+    return "not drawn recently";
   }
   return nullptr;
 }

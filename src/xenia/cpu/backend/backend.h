@@ -11,16 +11,17 @@
 #define XENIA_CPU_BACKEND_BACKEND_H_
 
 #include <atomic>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
+#include "xenia/base/mutex.h"
 #include "xenia/cpu/backend/machine_info.h"
-#include "xenia/cpu/thread_debug_info.h"
+#include "xenia/cpu/ppc/ppc_context.h"
 
 namespace xe {
 namespace cpu {
-class Breakpoint;
-class Function;
 class GuestFunction;
 class Module;
 class Processor;

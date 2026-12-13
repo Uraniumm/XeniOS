@@ -81,14 +81,10 @@ DECLARE_bool(shader_profiling);
 
 DECLARE_bool(readback_resolve_half_pixel_offset);
 
-DECLARE_bool(gpu_3d_to_2d_texture);
-
 DECLARE_bool(use_fuzzy_alpha_epsilon);
 
 DECLARE_bool(alu_round_toward_zero);
 DECLARE_bool(alu_rtz_draw_exact);
-
-DECLARE_bool(xenos_sample_positions);
 
 DECLARE_bool(texture_point_snap);
 

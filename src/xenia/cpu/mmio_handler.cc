@@ -484,26 +484,9 @@ bool MMIOHandler::HandleAccessViolation(Exception* ex) {
                                         access_violation_callback_context_,
                                         fault_host_address, is_write, ex);
     }
-    return false;
-#else
-    memory::PageAccess cur_access;
-    size_t page_length = memory::page_size();
-    memory::QueryProtect(fault_host_address, page_length, cur_access);
-    if (cur_access != memory::PageAccess::kNoAccess &&
-        (!is_write || cur_access != memory::PageAccess::kReadOnly)) {
-      // Another thread has cleared this watch. Abort.
-      XELOGD("Race condition on watch, was already cleared by another thread!");
-      return true;
-    }
-    // The address is not found within any range, so either a write watch or an
-    // actual access violation.
-    if (access_violation_callback_) {
-      return access_violation_callback_(std::move(lock),
-                                        access_violation_callback_context_,
-                                        fault_host_address, is_write, ex);
-    }
-    return false;
-#endif
+    return access_violation_callback_(global_critical_region_.Acquire(),
+                                      access_violation_callback_context_,
+                                      fault_host_address, is_write, ex);
   }
 
   auto rip = ex->pc();

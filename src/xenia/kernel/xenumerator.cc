@@ -16,6 +16,7 @@
 #include "xenia/base/logging.h"
 
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/xam/live_sessions.h"
 #include "xenia/vfs/devices/stfs_xbox.h"
 
 namespace xe {

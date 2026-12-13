@@ -13,13 +13,11 @@
 #include <cstddef>
 #include <utility>
 
-#include "third_party/capstone/include/capstone/capstone.h"
-#include "third_party/capstone/include/capstone/x86.h"
-
 #include "xenia/base/byte_order.h"
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
+#include "xenia/base/threading.h"
 #include "xenia/cpu/backend/vrsqrte_table.h"
 #include "xenia/cpu/backend/x64/x64_assembler.h"
 #include "xenia/cpu/backend/x64/x64_code_cache.h"
@@ -28,7 +26,6 @@
 #include "xenia/cpu/backend/x64/x64_sequences.h"
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
 #include "xenia/cpu/backend/x64/x64_tracers.h"
-#include "xenia/cpu/breakpoint.h"
 #include "xenia/cpu/mmio_handler.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/stack_walker.h"
@@ -114,12 +111,6 @@ static constexpr uint32_t guest_trampoline_template_offset_arg1 = 2,
                           guest_trampoline_template_offset_rcx = 0x16,
                           guest_trampoline_template_offset_rax = 0x20;
 X64Backend::X64Backend() : Backend(), code_cache_(nullptr) {
-  if (cs_open(CS_ARCH_X86, CS_MODE_64, &capstone_handle_) != CS_ERR_OK) {
-    assert_always("Failed to initialize capstone");
-  }
-  cs_option(capstone_handle_, CS_OPT_SYNTAX, CS_OPT_SYNTAX_INTEL);
-  cs_option(capstone_handle_, CS_OPT_DETAIL, CS_OPT_ON);
-  cs_option(capstone_handle_, CS_OPT_SKIPDATA, CS_OPT_OFF);
   // Probe for trampoline memory sub-4GB.  Succeeds on most Windows/Linux
   // configs; required by the fast indirection path (32-bit absolute slot
   // values).  If it fails, fall back to any VA and the code cache will
@@ -153,10 +144,6 @@ X64Backend::X64Backend() : Backend(), code_cache_(nullptr) {
 }
 
 X64Backend::~X64Backend() {
-  if (capstone_handle_) {
-    cs_close(&capstone_handle_);
-  }
-
   X64Emitter::FreeConstData(emitter_data_);
   ExceptionHandler::Uninstall(&ExceptionCallbackThunk, this);
   // gone if Memory was torn down first
@@ -702,25 +689,7 @@ bool X64Backend::ExceptionCallback(Exception* ex) {
       }
     }
   }
-  if (ex->code() != Exception::Code::kIllegalInstruction) {
-    // We only care about illegal instructions. Other things will be handled by
-    // other handlers (probably). If nothing else picks it up we'll be called
-    // with OnUnhandledException to do real crash handling.
-    return false;
-  }
-
-  // processor_->memory()->LookupVirtualMappedRange()
-
-  // Verify an expected illegal instruction.
-  auto instruction_bytes =
-      xe::load_and_swap<uint16_t>(reinterpret_cast<void*>(ex->pc()));
-  if (instruction_bytes != 0x0F0B) {
-    // Not our ud2 - not us.
-    return false;
-  }
-
-  // Let the processor handle things.
-  return processor()->OnThreadBreakpointHit(ex);
+  return false;
 }
 
 X64HelperEmitter::X64HelperEmitter(X64Backend* backend,

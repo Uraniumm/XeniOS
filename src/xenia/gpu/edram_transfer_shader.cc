@@ -18,6 +18,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/math.h"
+#include "xenia/gpu/edram_sample_layout_spirv.h"
 #include "xenia/gpu/render_target_cache.h"
 #include "xenia/gpu/spirv_builder.h"
 #include "xenia/gpu/spirv_compatibility.h"
@@ -993,38 +994,6 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
   // - Native 2x: top is 1 in Vulkan, bottom is 0.
   // - 2x as 4x: top is 0, bottom is 3.
 
-  // If the scale classes differ, convert the tile-local pixel coordinates to
-  // the source scale space - the remappings below transform between two
-  // layouts of one scale. The destination-space coordinates are saved for the
-  // host depth source. Sample indices don't change.
-  spv::Id dest_space_tile_pixel_x = dest_tile_pixel_x;
-  spv::Id dest_space_tile_pixel_y = dest_tile_pixel_y;
-  if (key.source_scale_native != key.dest_scale_native) {
-    if (key.dest_scale_native) {
-      // Native destination reading a scaled source - take the center host
-      // pixel of each guest pixel, like memexport and the resolve downscale
-      // do.
-      dest_tile_pixel_x = builder.createBinOp(
-          spv::OpIAdd, type_uint,
-          builder.createBinOp(spv::OpIMul, type_uint, dest_tile_pixel_x,
-                              builder.makeUintConstant(source_scale_x)),
-          builder.makeUintConstant(source_scale_x >> 1));
-      dest_tile_pixel_y = builder.createBinOp(
-          spv::OpIAdd, type_uint,
-          builder.createBinOp(spv::OpIMul, type_uint, dest_tile_pixel_y,
-                              builder.makeUintConstant(source_scale_y)),
-          builder.makeUintConstant(source_scale_y >> 1));
-    } else {
-      // Scaled destination reading a native source - duplicate guest pixels.
-      dest_tile_pixel_x =
-          builder.createBinOp(spv::OpUDiv, type_uint, dest_tile_pixel_x,
-                              builder.makeUintConstant(dest_scale_x));
-      dest_tile_pixel_y =
-          builder.createBinOp(spv::OpUDiv, type_uint, dest_tile_pixel_y,
-                              builder.makeUintConstant(dest_scale_y));
-    }
-  }
-
   // The transfer remaps the destination sample to the source sample through
   // the canonical sample coordinates, the layout is described in
   // XeEdramOffsetBytes in edram.xesli.
@@ -1047,13 +1016,31 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
   spv::Id source_tile_pixel_y = dest_tile_pixel_y;
   spv::Id source_color_half = spv::NoResult;
   if (key.source_msaa_samples != key.dest_msaa_samples ||
-      source_is_64bpp != dest_is_64bpp) {
-    // Remap the destination view sample to the source view using the canonical
-    // coordinates, both views are in the source scale space here.
+      source_is_64bpp != dest_is_64bpp ||
+      (scale_classes_differ &&
+       key.dest_msaa_samples != xenos::MsaaSamples::k1X)) {
     CanonicalSampleCoords canonical = CanonicalizeSample(
         builder, type_uint, key.dest_msaa_samples,
         options.msaa_2x_attachments_supported, dest_tile_pixel_x,
-        dest_tile_pixel_y, dest_sample_id, source_scale_x, source_scale_y);
+        dest_tile_pixel_y, dest_sample_id, dest_scale_x, dest_scale_y);
+    if (scale_classes_differ) {
+      if (key.dest_scale_native) {
+        // Native destination reading a scaled source - take the center
+        // subpixel of each guest sample, like memexport and the resolve
+        // downscale do.
+        canonical.sub_x = source_scale_x > 1
+                              ? builder.makeUintConstant(source_scale_x >> 1)
+                              : spv::NoResult;
+        canonical.sub_y = source_scale_y > 1
+                              ? builder.makeUintConstant(source_scale_y >> 1)
+                              : spv::NoResult;
+      } else {
+        // Scaled destination reading a native source - duplicate guest
+        // samples.
+        canonical.sub_x = spv::NoResult;
+        canonical.sub_y = spv::NoResult;
+      }
+    }
     if (dest_is_64bpp && !source_is_64bpp) {
       // The low 32bpp half of the 64bpp destination sample is obtained from
       // the source pixel at u = 2 * u_64bpp, and the high half comes from the
@@ -1079,14 +1066,33 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
     if (source_host_sample_id != spv::NoResult) {
       source_sample_id = source_host_sample_id;
     }
+  } else if (scale_classes_differ) {
+    // Single sampled views of the same format in different scale classes.
+    if (key.dest_scale_native) {
+      // Native destination reading a scaled source - take the center host
+      // pixel of each guest pixel.
+      source_tile_pixel_x = builder.createBinOp(
+          spv::OpIAdd, type_uint,
+          builder.createBinOp(spv::OpIMul, type_uint, dest_tile_pixel_x,
+                              builder.makeUintConstant(source_scale_x)),
+          builder.makeUintConstant(source_scale_x >> 1));
+      source_tile_pixel_y = builder.createBinOp(
+          spv::OpIAdd, type_uint,
+          builder.createBinOp(spv::OpIMul, type_uint, dest_tile_pixel_y,
+                              builder.makeUintConstant(source_scale_y)),
+          builder.makeUintConstant(source_scale_y >> 1));
+    } else {
+      // Scaled destination reading a native source - duplicate guest pixels.
+      source_tile_pixel_x =
+          builder.createBinOp(spv::OpUDiv, type_uint, dest_tile_pixel_x,
+                              builder.makeUintConstant(dest_scale_x));
+      source_tile_pixel_y =
+          builder.createBinOp(spv::OpUDiv, type_uint, dest_tile_pixel_y,
+                              builder.makeUintConstant(dest_scale_y));
+    }
   }
   assert_true((source_color_half != spv::NoResult) ==
               (source_is_64bpp && !dest_is_64bpp));
-
-  // Source coordinates are derived - the host depth source path below needs
-  // the destination-space coordinates back.
-  dest_tile_pixel_x = dest_space_tile_pixel_x;
-  dest_tile_pixel_y = dest_space_tile_pixel_y;
 
   uint32_t source_pixel_width_dwords_log2 =
       uint32_t(key.source_msaa_samples >= xenos::MsaaSamples::k4X) +

@@ -9,7 +9,6 @@
 
 #include "xenia/kernel/xevent.h"
 
-#include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
@@ -73,11 +72,6 @@ void XEvent::InitializeNative(void* native_ptr,
 
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
   set_priority_increment(priority_increment);
-  if (manual_reset_) {
-    // Releases every waiter parked right now, even if the event is reset
-    // before they run. Must precede the wake below.
-    pulse_epoch_.fetch_add(1);
-  }
   // KeSetEvent returns the signal state from before.
   int32_t old_signal_state;
   {
@@ -87,6 +81,12 @@ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
     kevent->header.signal_state = 1;
     host_signaled_ = true;
     event_->Set();
+    if (manual_reset_) {
+      // Releases every waiter parked right now, even if the event is reset
+      // before they run. Bumped after the state so a waiter that sees it can't
+      // reset the event before this set lands, and before the wake below.
+      pulse_epoch_.fetch_add(1);
+    }
   }
   WakeCooperativeWaiters();
   return old_signal_state;
@@ -105,16 +105,18 @@ int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
     Set(priority_increment, wait);
     return old_signal_state;
   }
-  if (manual_reset_) {
-    // Releases every waiter parked right now. Must precede the wake below.
-    pulse_epoch_.fetch_add(1);
-  }
   {
     auto global_lock = global_critical_region_.Acquire();
     event_->Pulse();
     // Pulse leaves the event reset after releasing waiters.
     kevent->header.signal_state = 0;
     host_signaled_ = false;
+    if (manual_reset_) {
+      // Releases every waiter parked right now. Bumped after the state so a
+      // waiter that sees it can't set the event before this reset lands, and
+      // before the wake below.
+      pulse_epoch_.fetch_add(1);
+    }
   }
   WakeCooperativeWaiters();
   return old_signal_state;
@@ -189,56 +191,6 @@ void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
   *out_state = state;
 }
 void XEvent::Clear() { Reset(); }
-
-bool XEvent::Save(ByteStream* stream) {
-  XELOGD("XEvent {:08X} ({})", handle(), manual_reset_ ? "manual" : "auto");
-  SaveObject(stream);
-
-  bool signaled = true;
-  auto result =
-      xe::threading::Wait(event_.get(), false, std::chrono::milliseconds(0));
-  if (result == xe::threading::WaitResult::kSuccess) {
-    signaled = true;
-  } else if (result == xe::threading::WaitResult::kTimeout) {
-    signaled = false;
-  } else {
-    assert_always();
-  }
-
-  if (signaled) {
-    // Reset the event in-case it's an auto-reset.
-    event_->Set();
-  }
-
-  stream->Write<bool>(signaled);
-  stream->Write<bool>(manual_reset_);
-
-  return true;
-}
-
-object_ref<XEvent> XEvent::Restore(KernelState* kernel_state,
-                                   ByteStream* stream) {
-  auto evt = new XEvent(nullptr);
-  evt->kernel_state_ = kernel_state;
-
-  evt->RestoreObject(stream);
-  bool signaled = stream->Read<bool>();
-  evt->manual_reset_ = stream->Read<bool>();
-
-  if (evt->manual_reset_) {
-    evt->event_ = xe::threading::Event::CreateManualResetEvent(false);
-  } else {
-    evt->event_ = xe::threading::Event::CreateAutoResetEvent(false);
-  }
-  assert_not_null(evt->event_);
-
-  if (signaled) {
-    evt->event_->Set();
-  }
-  evt->host_signaled_ = signaled;
-
-  return object_ref<XEvent>(evt);
-}
 
 }  // namespace kernel
 }  // namespace xe

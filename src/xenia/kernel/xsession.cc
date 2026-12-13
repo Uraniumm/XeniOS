@@ -17,7 +17,10 @@
 #include <unordered_map>
 
 #include "xenia/base/logging.h"
+#include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/util/game_info_database.h"
+#include "xenia/kernel/xam/live_friends.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/user_tracker.h"
 #include "xenia/emulator.h"
@@ -27,8 +30,9 @@
 #include "xenia/kernel/xam/xam_live_stats.h"
 #include "xenia/kernel/xam/xam_live_social.h"
 #include "xenia/kernel/xam/xam_state.h"
-#include "xenia/kernel/xam/xam_system_link.h"
-#include "xenia/net/system_link.h"
+#include "xenia/kernel/xam/xam_xnet.h"
+#include "xenia/net/live_directory.h"
+#include "xenia/net/xnet.h"
 
 namespace xe {
 namespace kernel {
@@ -240,14 +244,26 @@ X_RESULT XSession::Create(uint32_t flags, uint32_t user_index,
 
   auto info = memory()->TranslateVirtual<XSESSION_INFO*>(session_info_ptr);
   const bool peer_network = flags & SessionFlags::PEER_NETWORK;
-  // Only a peer network session needs System Link.
-  auto link = peer_network ? xam::GetSystemLink(kernel_state_) : nullptr;
-  if (flags & SessionFlags::HOST) {
-    net::SystemLink::CreateKey(
-        info->session_id, info->key_exchange_key,
-        link ? link->cross_platform()
-             : xam::CrossPlatformSystemLink(kernel_state_));
-    info->host_address = link ? link->identity() : net::secure::Address{};
+  const bool host = flags & SessionFlags::HOST;
+  // The host of a presence or matchmaking session gets an online key.
+  const bool live_host =
+      host && (flags & (SessionFlags::PRESENCE | SessionFlags::MATCHMAKING));
+  auto xnet = peer_network || live_host ? xam::GetXNet(kernel_state_) : nullptr;
+  if (host) {
+    if (live_host) {
+      net::XNet::CreateOnlineKey(info->session_id, info->key_exchange_key);
+    } else {
+      net::XNet::CreateSystemLinkKey(
+          info->session_id, info->key_exchange_key,
+          xnet ? xnet->cross_platform()
+               : xam::CrossPlatformSystemLink(kernel_state_));
+    }
+    // The address XNetGetTitleXnAddr gives.
+    info->host_address = {};
+    if (xnet) {
+      info->host_address =
+          xnet->online() ? xnet->online_identity() : xnet->identity();
+    }
   } else if (!peer_network) {
     *info = {};
   }
@@ -257,16 +273,24 @@ X_RESULT XSession::Create(uint32_t flags, uint32_t user_index,
     has_info_ = true;
     PublishLocked();
   }
-  if (!link) {
-    return X_ERROR_SUCCESS;
+  // Only a peer network session registers its key.
+  if (xnet && peer_network) {
+    // The title may have registered the key itself.
+    const uint32_t error =
+        xnet->RegisterKey(info->session_id, info->key_exchange_key);
+    if (error && error != net::kWsaAlready) {
+      XELOGW("XSession: XNet refused the session key, error {}", error);
+      return 0x8015520D;
+    }
+    xnet_ = xnet;
+    registered_key_ = info->session_id;
   }
-
-  // The title may have registered the key itself.
-  const uint32_t error =
-      link->RegisterKey(info->session_id, info->key_exchange_key);
-  if (error && error != net::kWsaAlready) {
-    XELOGW("XSession: System Link refused the session key, error {}", error);
-    return 0x8015520D;
+  if (live_host) {
+    auto directory = xam::GetLiveDirectory(kernel_state_);
+    std::lock_guard lock(mutex_);
+    directory_ = directory;
+    listed_ = true;
+    UpdateListing();
   }
   system_link_ = link;
   registered_key_ = info->session_id;
@@ -302,8 +326,8 @@ X_RESULT XSession::DeleteSession() {
     PublishRemotePlayersLocked();
   }
   if (registered_key_) {
-    if (auto link = system_link_.lock()) {
-      link->UnregisterKey(*registered_key_);
+    if (auto xnet = xnet_.lock()) {
+      xnet->UnregisterKey(*registered_key_);
     }
     registered_key_.reset();
   }
@@ -333,7 +357,10 @@ void XSession::Join(uint32_t count, uint32_t xuids_ptr,
     } else if (xuids_ptr) {
       member.xuid = xe::load_and_swap<uint64_t>(
           memory()->TranslateVirtual(xuids_ptr + i * 8));
-      member.user_index = XUserIndexNone;
+      // A signed-in user's XUID joins them as a local member.
+      const uint8_t local =
+          xam->profile_manager()->GetUserIndexAssignedToProfile(member.xuid);
+      member.user_index = local < XUserMaxUserCount ? local : XUserIndexNone;
     } else {
       return;
     }
@@ -487,6 +514,105 @@ X_RESULT XSession::FlushStats() {
   return X_ERROR_SUCCESS;
 }
 
+X_RESULT XSession::MigrateHost(uint32_t user_index, uint32_t info_ptr) {
+  if (!info_ptr) {
+    return X_E_INVALIDARG;
+  }
+  auto* info = memory()->TranslateVirtual<XSESSION_INFO*>(info_ptr);
+  // Got first, as they can start XNet.
+  auto xnet = xam::GetXNet(kernel_state_);
+  auto directory = xam::GetLiveDirectory(kernel_state_);
+  XSESSION_INFO old_info, new_info;
+  {
+    std::lock_guard lock(mutex_);
+    if (state_ == kDeleted || info_.session_id == net::KeyId{} ||
+        !(flags_ & (SessionFlags::PRESENCE | SessionFlags::MATCHMAKING)) ||
+        !(flags_ & SessionFlags::PEER_NETWORK)) {
+      return 0x80155206;  // X_ONLINE_E_SESSION_WRONG_STATE
+    }
+    const bool was_host = flags_ & SessionFlags::HOST;
+    const bool host = user_index <= XUserMaxUserCount;
+    if (host) {
+      const auto* profile =
+          kernel_state_->xam_state()->GetUserProfile(user_index);
+      if (!profile) {
+        return X_E_INVALIDARG;
+      }
+      if (!profile->IsLiveEnabled()) {
+        return 0x80155209;  // X_ONLINE_E_SESSION_NOT_LOGGED_ON
+      }
+      if (was_host && user_index_ == user_index) {
+        return X_ERROR_SUCCESS;
+      }
+    }
+    if (was_host) {
+      Withdraw();
+    }
+    old_info = info_;
+    if (host) {
+      // A new session for this console to host.
+      net::XNet::CreateOnlineKey(info_.session_id, info_.key_exchange_key);
+      info_.host_address = {};
+      if (xnet) {
+        info_.host_address =
+            xnet->online() ? xnet->online_identity() : xnet->identity();
+      }
+      flags_ |= SessionFlags::HOST;
+      user_index_ = user_index;
+      *info = info_;
+    } else {
+      info_ = *info;
+      flags_ &= ~SessionFlags::HOST;
+    }
+    new_info = info_;
+    if (host &&
+        (flags_ & (SessionFlags::PRESENCE | SessionFlags::MATCHMAKING))) {
+      directory_ = directory;
+      listed_ = true;
+      UpdateListing();
+    }
+    UpdatePresence();
+  }
+  // Outside the lock, which XNet's callbacks can wait on.
+  if (xnet &&
+      xnet->ReplaceKey(old_info.session_id, new_info.session_id,
+                       new_info.key_exchange_key) == 0 &&
+      registered_key_ == old_info.session_id) {
+    registered_key_ = new_info.session_id;
+    xnet_ = xnet;
+  }
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::WriteStats(uint64_t xuid) {
+  std::lock_guard lock(mutex_);
+  if (!(flags_ & SessionFlags::STATS)) {
+    return 0x80155204;  // X_ONLINE_E_SESSION_INVALID_FLAGS
+  }
+  if (state_ != kInGame) {
+    return 0x80155206;  // X_ONLINE_E_SESSION_WRONG_STATE
+  }
+  // A member by either of their XUIDs.
+  auto* xam = kernel_state_->xam_state();
+  if (xuid && std::ranges::none_of(members_, [&](const Member& member) {
+        const auto* profile = member.user_index < XUserMaxUserCount
+                                  ? xam->GetUserProfile(member.user_index)
+                                  : nullptr;
+        return member.xuid == xuid || (profile && profile->xuid() == xuid);
+      })) {
+    return 0x80159003;
+  }
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XSession::FlushStats() {
+  std::lock_guard lock(mutex_);
+  if (state_ != kInGame) {
+    return 0x80155206;  // X_ONLINE_E_SESSION_WRONG_STATE
+  }
+  return X_ERROR_SUCCESS;
+}
+
 X_RESULT XSession::Modify(uint32_t flags, uint32_t max_public_slots,
                           uint32_t max_private_slots) {
   std::lock_guard lock(mutex_);
@@ -513,6 +639,8 @@ X_RESULT XSession::Modify(uint32_t flags, uint32_t max_public_slots,
 
   const auto [used_public, used_private] = UsedSlots();
   if (max_public_slots < used_public || max_private_slots < used_private) {
+    UpdateListing();
+    UpdatePresence();
     return 0x80155202;  // X_ONLINE_E_SESSION_FULL
   }
   max_public_slots_ = max_public_slots;
@@ -546,19 +674,10 @@ X_RESULT XSession::GetDetails(uint32_t size_ptr, uint32_t details_ptr) {
   details->max_public_slots = max_public_slots_;
   details->max_private_slots = max_private_slots_;
 
-  // Only a matchmaking session open to joiners reports free slots.
-  uint32_t available_public = 0;
-  uint32_t available_private = 0;
-  const bool closed = (flags_ & (SessionFlags::JOIN_IN_PROGRESS_DISABLED |
-                                 SessionFlags::ARBITRATION)) &&
-                      state_ == kInGame;
-  if (!closed && (flags_ & SessionFlags::MATCHMAKING) && state_ != kDeleted) {
-    const auto [used_public, used_private] = UsedSlots();
-    available_public =
-        max_public_slots_ - std::min(used_public, max_public_slots_);
-    available_private =
-        max_private_slots_ - std::min(used_private, max_private_slots_);
-  }
+  // Only a matchmaking session reports free slots.
+  const auto [available_public, available_private] =
+      flags_ & SessionFlags::MATCHMAKING ? OpenSlots()
+                                         : std::pair<uint32_t, uint32_t>{};
   details->available_public_slots = available_public;
   details->available_private_slots = available_private;
   details->state = state_;

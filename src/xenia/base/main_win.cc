@@ -23,9 +23,10 @@
 // For RequestWin32HighResolutionTimer.
 #include <winternl.h>
 
-DEFINE_bool(win32_high_resolution_timer, true,
-            "Requests high-resolution timer from the NT kernel", "Win32");
-DEFINE_bool(
+DEFINE_transient_bool(win32_high_resolution_timer, true,
+                      "Requests high-resolution timer from the NT kernel",
+                      "Win32");
+DEFINE_transient_bool(
     win32_mmcss, true,
     "Opt in the Multimedia Class Scheduler Service (MMCSS) scheduling for "
     "prioritized access to CPU resources",
@@ -190,12 +191,15 @@ int InitializeWin32App(const std::string_view app_name) {
   xe::InitializeLogging(app_name);
 
   // Print version info.
-  XELOGI(
-      "Build: "
-#ifdef XE_BUILD_IS_PR
-      "PR#" XE_BUILD_PR_NUMBER " - "
+  XELOGI("Build: "
+#ifdef XE_BUILD_VERSION
+         XE_BUILD_VERSION
+         " - "
 #endif
-      XE_BUILD_BRANCH "@" XE_BUILD_COMMIT_SHORT " on " XE_BUILD_DATE);
+#ifdef XE_BUILD_IS_PR
+         "PR#" XE_BUILD_PR_NUMBER " - "
+#endif
+         XE_BUILD_BRANCH "@" XE_BUILD_COMMIT_SHORT " on " XE_BUILD_DATE);
 
   // Request high-performance timing and scheduling.
   if (cvars::win32_high_resolution_timer) {

@@ -138,3 +138,12 @@
 	path = third_party/spirv2air
 	url = https://github.com/xenios-jp/spirv2air.git
 	branch = main
+[submodule "third_party/libjuice"]
+    path = third_party/libjuice
+    url = https://github.com/paullouisageneau/libjuice.git
+[submodule "third_party/miniupnp"]
+    path = third_party/miniupnp
+    url = https://github.com/miniupnp/miniupnp.git
+[submodule "third_party/secp256k1"]
+    path = third_party/secp256k1
+    url = https://github.com/bitcoin-core/secp256k1.git

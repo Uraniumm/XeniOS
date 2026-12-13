@@ -281,8 +281,6 @@ class X64Backend : public Backend {
   bool RedirectUncoveredCall(Exception* ex);
   static uint64_t ReleaseFaultingReservedStore(void* data, Exception* ex);
 
-  uintptr_t capstone_handle_ = 0;
-
   // Every live guest context, so code the guest overwrites can be forgotten on
   // the threads that cached it rather than only on the one that wrote it.
   xe::global_critical_region global_critical_region_;

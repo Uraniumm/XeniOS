@@ -12,6 +12,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 #include "xenia/kernel/xam/achievement_manager.h"
@@ -87,6 +88,15 @@ class XamState {
   // xam's string table XamLookupCommonStringByIndex reads, loaded on first use.
   // 0 when it can't be loaded.
   std::optional<uint32_t> common_string_table_;
+
+  // Set between XCustomRegisterDynamicActions and its unregister call.
+  std::atomic<bool> dynamic_actions_registered_ = false;
+
+  // XAuth's state from the title's XampXAuthStartup calls. The count goes
+  // negative on a shutdown without a matching startup.
+  std::mutex xauth_mutex_;
+  int32_t xauth_start_count_ = 0;
+  uint32_t xauth_title_buffer_ = 0;
 
  private:
   void LoadLanguageLocaleFallback();
