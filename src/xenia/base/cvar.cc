@@ -126,7 +126,8 @@ void ParseLaunchArguments(int& argc, char**& argv,
     xe::AttachConsole();
     if (xe::has_console_attached()) {
       std::cout << e.what() << std::endl;
-      PrintHelpAndExit();
+      // PrintHelpAndExit();
+      ShowTextAndExit(xe::SimpleMessageBoxType::Help, LaunchOptionsHelp(false));
     } else {
       std::string m =
           "Invalid launch options were given: " + std::string(e.what()) +
