@@ -37,13 +37,13 @@ static constexpr DummyDeviceInfo dummy_hdd_device_info_ = {
     DummyDeviceId::HDD, DeviceType::HDD,
     20ull * ONE_GB,  // 20GB
     10ull * ONE_GB,  // 10GB.
-    u"Dummy HDD",
+    u"Hard Drive",
 };
 static constexpr DummyDeviceInfo dummy_odd_device_info_ = {
     DummyDeviceId::ODD, DeviceType::ODD,
     7ull * ONE_GB,  // 7GB (rough maximum)
     0ull * ONE_GB,  // read-only FS, so no free space
-    u"Dummy ODD",
+    u"Optical Drive",
 };
 static const DummyDeviceInfo* dummy_device_infos_[] = {
     &dummy_hdd_device_info_,
