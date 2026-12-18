@@ -8,11 +8,13 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
@@ -36,6 +38,7 @@
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_strings.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_modules.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xconfig.h"
@@ -79,6 +82,12 @@ DEFINE_bool(in_process_title_relaunch, true,
             "Handle title-to-title launches in-process via full "
             "Shutdown/Setup cycle instead of spawning a new emulator process.",
             "Kernel");
+
+DEFINE_bool(xam_debug_force_output, false,
+            "Print filtered XAM debug messages without changing guest "
+            "return/break semantics.", "Logging");
+DEFINE_bool(xam_debug_log_break_requests, false,
+            "Log suppressed guest RTL debug trap requests.", "Logging");
 
 namespace xe {
 namespace kernel {
@@ -883,6 +892,57 @@ DECLARE_XAM_EXPORT1(XdfLaunchNewImageFromCache, kNone, kImplemented);
 
 // The package manager's error for a name no installed package has.
 constexpr X_HRESULT kPackageFileNotFound = 0x8B050009;
+
+// Find the installed system content package containing an indexed resource.
+// Native XAM export 0x640 forwards to message 0x25002. The 17489 package
+// manager searches XMNP package-index entries case-insensitively and returns
+// the containing package's guest path plus its version.
+X_HRESULT_result_t XamPackageManagerFindPackageContainingIndexedXEX_entry(
+    lpstring_t indexed_name_ptr, lpvoid_t package_path_ptr,
+    dword_t path_capacity, lpdword_t package_version_ptr) {
+  if (!indexed_name_ptr || !package_path_ptr ||
+      !path_capacity || !package_version_ptr) {
+    return X_E_INVALIDARG;
+  }
+  auto manifest_entry = kernel_state()->file_system()->ResolvePath(
+      fmt::format("{}\\{}", kSystemExtPartition, kSystemManifestName));
+  if (!manifest_entry) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_FILE_NOT_FOUND);
+  }
+  vfs::File* file = nullptr;
+  if (XFAILED(manifest_entry->Open(vfs::FileAccess::kFileReadData, &file))) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_FILE_NOT_FOUND);
+  }
+  std::vector<uint8_t> manifest(manifest_entry->size());
+  size_t read = 0;
+  const X_STATUS status = file->ReadSync(manifest, 0, &read);
+  file->Destroy();
+  if (XFAILED(status) || read != manifest.size()) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_FILE_NOT_FOUND);
+  }
+  const auto package = FindIndexedSystemPackage(manifest, indexed_name_ptr.value());
+  if (!package) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_FILE_NOT_FOUND);
+  }
+  // Do not truncate the package path: native XAM fails when the buffer is
+  // insufficient. Preserve the caller's output buffer on failure.
+  if (package->guest_path.size() + 1 > uint32_t(path_capacity)) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_INSUFFICIENT_BUFFER);
+  }
+  std::memcpy(package_path_ptr.as<uint8_t*>(), package->guest_path.c_str(),
+              package->guest_path.size() + 1);
+  // XMNP stores a packed 2.0.build.QFE version such as 0x20445100.
+  // GetPackageBuild appears to return the 16-bit build field (17489 here).
+  // Confirm the native getter before treating this as ABI-exact.
+  const uint32_t package_build = (package->version >> 8) & 0xFFFF;
+  *package_version_ptr = package_build;
+  XELOGI("XAM indexed package {} => {} (build {}, manifest 0x{:08X})",
+         indexed_name_ptr.value(), package->guest_path, package_build,
+         package->version);
+  return X_E_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamPackageManagerFindPackageContainingIndexedXEX, kNone,
+                    kImplemented);
 
 // Gives the path of a system extended partition file, which is how the
 // dashboard finds its language packs.
@@ -1930,6 +1990,8 @@ dword_result_t XamIsOptionalMediaUpdateInstalled_entry(lpstring_t module_name,
   return version >= min_version;
 }
 DECLARE_XAM_EXPORT1(XamIsOptionalMediaUpdateInstalled, kNone, kImplemented);
+
+#include "xenia/kernel/xam/xam_debug_impl.inc"
 
 }  // namespace xam
 }  // namespace kernel
