@@ -29,7 +29,13 @@
 #include <string>
 #include <vector>
 
+#include "xenia/kernel/xboxkrnl/xshell_probe.h"
+
 DECLARE_bool(debug);
+
+DEFINE_bool(xshell_probe_force_enabled, true,
+            "Experiment: report the fitted XDK-GB bank enabled to XShell only.",
+            "Kernel");
 
 DEFINE_int32(
     console_type, -1,
@@ -302,19 +308,25 @@ dword_result_t DmGetXbeInfo_entry(lpstring_t name,
 }
 DECLARE_XBDM_EXPORT1(DmGetXbeInfo, kDebug, kStub);
 
+static uint32_t ReportedMemoryState() {
+  return xshell_probe::Report(kernel_state()->title_id(), cvars::console_type,
+                              cvars::console_debug_memory_state,
+                              cvars::xshell_probe_force_enabled);
+}
+
 dword_result_t DmGetConsoleDebugMemoryStatus_entry(
     lpdword_t memory_config_ptr) {
   if (!memory_config_ptr) {
     return XBDM_INVALIDARG;
   }
 
-  const uint32_t state =
-      cvars::console_debug_memory_state;
+  const uint32_t state = ReportedMemoryState();
 
   if (state > DM_CONSOLEMEMCONFIG_ADDITIONALMEMENABLED) {
     return XBDM_INVALIDARG;
   }
 
+  XELOGI("[GB] DmGetConsoleDebugMemoryStatus state={}", state);
   *memory_config_ptr = state;
   return XBDM_SUCCESSFUL;
 }
@@ -326,8 +338,7 @@ dword_result_t DmGetConsoleFeatures_entry(
     return XBDM_INVALIDARG;
   }
 
-  const uint32_t state =
-      cvars::console_debug_memory_state;
+  const uint32_t state = ReportedMemoryState();
 
   if (state > DM_CONSOLEMEMCONFIG_ADDITIONALMEMENABLED) {
     return XBDM_INVALIDARG;
@@ -347,6 +358,9 @@ dword_result_t DmGetConsoleFeatures_entry(
 
   // SECONDARY_NIC (0x2) deliberately not advertised.
 
+  XELOGI("[GB] DmGetConsoleFeatures title={:08X} type={} runtime={} "
+         "reported={} mask=0x{:08X}", kernel_state()->title_id(),
+         cvars::console_type, cvars::console_debug_memory_state, state, features);
   *features_ptr = features;
   return XBDM_SUCCESSFUL;
 }

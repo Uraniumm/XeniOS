@@ -372,6 +372,10 @@ bool ReadConfig(const std::filesystem::path& file_path,
     if (const toml::node* config_key_node =
             FindConfigNode(config, *config_var)) {
       config_var->LoadConfigValue(config_key_node);
+      if (config_var->name() == "console_debug_memory_state") {
+        XELOGI("[GB] parsed={} commandline_or_config={}",
+               config_var->config_value(), config_var->commandline_value());
+      }
     }
   }
 

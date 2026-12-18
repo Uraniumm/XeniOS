@@ -19,6 +19,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_ob.h"
+#include "xenia/kernel/xboxkrnl/raw_flash.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xevent.h"
@@ -31,7 +32,12 @@
 #include "xenia/vfs/device.h"
 #include "xenia/xbox.h"
 
+#include "xenia/kernel/xboxkrnl/xshell_probe.h"
+
 DECLARE_bool(apply_title_update);
+DECLARE_int32(console_type);
+DECLARE_uint32(console_debug_memory_state);
+DECLARE_bool(xshell_probe_force_enabled);
 
 namespace xe {
 namespace kernel {
@@ -357,12 +363,33 @@ dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
     result = HideXeFuTitleUpdate(target_path);
   }
 
+  uint32_t probe_state = 0;
+  if (!has_root_handle && IsRawFlashPath(target_path) &&
+      !(options & kIoOpenTargetDirectory) &&
+      !(create_options & CreateOptions::FILE_DIRECTORY_FILE)) {
+    const auto title = kernel_state()->title_id();
+    const auto state = cvars::console_debug_memory_state;
+    if (xshell_probe::Selected(title, cvars::console_type, state)) {
+      probe_state = xshell_probe::Report(title, cvars::console_type, state,
+                                         cvars::xshell_probe_force_enabled);
+    }
+    XELOGI("[GB] flash open title={:08X} type={} runtime={} probe={} access={:08X}",
+           title, cvars::console_type, state, probe_state, uint32_t(desired_access));
+  }
+
   // Attempt open (or create). The host open can block on a slow drive.
   vfs::File* vfs_file;
   vfs::FileAction file_action;
   if (XSUCCEEDED(result)) {
     kernel_state()->RunBlockingIo(
         [&]() {
+          // XShell configures an XDK-GB through the NAND header.
+          if (probe_state) {
+            result = OpenRawFlash(
+                vfs::FileDisposition((uint32_t)creation_disposition),
+                probe_state, desired_access, &vfs_file, &file_action);
+            return;
+          }
           if (options & kIoOpenTargetDirectory) {
             result = kernel_state()->file_system()->OpenFile(
                 root_entry, xe::utf8::find_base_guest_path(target_path),
@@ -889,6 +916,20 @@ dword_result_t NtDeviceIoControlFile_entry(
     dword_t apc_context, pointer_t<X_IO_STATUS_BLOCK> io_status_block,
     dword_t io_control_code, lpvoid_t input_buffer, dword_t input_buffer_len,
     lpvoid_t output_buffer, dword_t output_buffer_len) {
+  // XShell asks for geometry before a block rewrite. Fail before the
+  // unhandled-IOCTL assertion, without claiming the setting was saved.
+  if (io_control_code == 0x003C0028) {
+    auto flash = kernel_state()->object_table()->LookupObject<XFile>(handle);
+    if (flash && IsProbeFlashFile(flash->file())) {
+      XELOGI("[GB] flash IOCTL 003C0028 out={} refused (display probe)",
+             uint32_t(output_buffer_len));
+      if (io_status_block) {
+        io_status_block->information = 0;
+        io_status_block->status = X_STATUS_ACCESS_DENIED;
+      }
+      return X_STATUS_ACCESS_DENIED;
+    }
+  }
   // Called by XMountUtilityDrive cache-mounting code
   // (checks if the returned values look valid, values below seem to pass the
   // checks)
